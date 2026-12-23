@@ -16,7 +16,13 @@ function params_setup(sem,
     end
 
     backend = inputs[:backend]
-    
+
+	if !get(inputs, :loptimization, false) && !(T <: AbstractFloat)
+        error("Number type T = $T is not a float. Non-float types require :loptimization => true.")
+		#Safeguard. ForwardDiff.jl for optimization may use non-float type for T. 
+		#Checking here to make sure that T<:AbstractFloat if this is not an optimization run.
+    end
+	
     uODE = allocate_uODE(sem.mesh.SD,
                          sem.mesh.npoin,
                          T, backend;

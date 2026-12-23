@@ -1,8 +1,24 @@
 #-------------------------------------------------------------------------------------------
+# Safeguard function for checking that T<:AbstractFloat, 
+# while still allowing use of T<:Real for compatibility with ForwardDiff.jl
+#-------------------------------------------------------------------------------------------
+function check_number_type(T, caller::String)
+    if T <: Integer
+        error(" $caller: number type T = $T is an integer type. Use a float type (e.g. Float64).")
+    elseif !(T <: AbstractFloat)
+        @warn " $caller: number type T = $T is not a float. This is expected only for inverse problems (:loptimization => true)." maxlog=1
+    end
+    return nothing
+end
+
+#-------------------------------------------------------------------------------------------
 # Solution variables
 #-------------------------------------------------------------------------------------------
-Base.@kwdef mutable struct St_uODE{T <: AbstractFloat, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
+Base.@kwdef mutable struct St_uODE{T <: Real, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
 
+    check_number_type(T, "St_uODE") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     u::Arr1       = KernelAbstractions.zeros(backend, T, dims1)
     uaux::Arr2    = KernelAbstractions.zeros(backend, T, dims2)
     vaux::Arr3    = KernelAbstractions.zeros(backend, T, dims3) #generic auxiliary array for general use
@@ -26,8 +42,11 @@ function allocate_uODE(SD, npoin, T, backend; neqs=1)
     return uODE
 end
 
-Base.@kwdef mutable struct St_SolutionVars{T <: AbstractFloat, dims1, nvars, backend, Arr1}
+Base.@kwdef mutable struct St_SolutionVars{T <: Real, dims1, nvars, backend, Arr1}
 
+    check_number_type(T, "St_SolutionVars") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     qnp1::Arr1  = KernelAbstractions.zeros(backend,  T, dims1) # qⁿ⁺¹
     qn::Arr1    = KernelAbstractions.zeros(backend,  T, dims1) # qⁿ
     qout::Arr1  = KernelAbstractions.zeros(backend,  T, dims1) # qⁿ
@@ -59,8 +78,11 @@ end
 #-------------------------------------------------------------------------------------------
 # rhs
 #-------------------------------------------------------------------------------------------
-Base.@kwdef mutable struct St_rhs{T <: AbstractFloat, dims1, dims2, backend, Arr1, Arr2}
+Base.@kwdef mutable struct St_rhs{T <: Real, dims1, dims2, backend, Arr1, Arr2}
 
+    check_number_type(T, "St_rhs") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     RHS::Arr1          = KernelAbstractions.zeros(backend,  T, dims1)
     RHS_visc::Arr1     = KernelAbstractions.zeros(backend,  T, dims1)
     rhs_el::Arr2       = KernelAbstractions.zeros(backend,  T, dims2)
@@ -95,7 +117,11 @@ end
 #-------------------------------------------------------------------------------------------
 # Fluxes
 #-------------------------------------------------------------------------------------------
-Base.@kwdef mutable struct St_fluxes{T <: AbstractFloat, dims1, dims2, backend, Arr1, Arr2}
+Base.@kwdef mutable struct St_fluxes{T <: Real, dims1, dims2, backend, Arr1, Arr2}
+
+    check_number_type(T, "St_fluxes") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     F::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
     G::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
     H::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
@@ -127,8 +153,11 @@ end
 #-------------------------------------------------------------------------------------------
 # Boundary Fluxes
 #-------------------------------------------------------------------------------------------
-Base.@kwdef mutable struct St_bdy_fluxes{T <: AbstractFloat, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
+Base.@kwdef mutable struct St_bdy_fluxes{T <: Real, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
 
+    check_number_type(T, "St_bdy_fluxes") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     F_surf::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
     S_face::Arr2 = KernelAbstractions.zeros(backend,  T, dims2)
     S_flux::Arr3 = KernelAbstractions.zeros(backend,  T, dims3)
@@ -162,7 +191,11 @@ end
 #-------------------------------------------------------------------------------------------
 # Arbitrary ijk-defined quantity f:
 #-------------------------------------------------------------------------------------------
-Base.@kwdef mutable struct St_fijk{T <: AbstractFloat, dims1, backend, Arr1}
+Base.@kwdef mutable struct St_fijk{T <: Real, dims1, backend, Arr1}
+
+    check_number_type(T, "St_fijk") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     fijk::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
 end
 function allocate_fijk(SD, ngl, T, backend; neqs=1)
@@ -184,7 +217,11 @@ end
 #-------------------------------------------------------------------------------------------
 # Derivative operators: e.g. gradient(f): ∇f = [∂f∂x, ∂f/∂y, ∂f/∂z]
 #-------------------------------------------------------------------------------------------
-Base.@kwdef mutable struct St_∇f{T <: AbstractFloat, dims1, backend, Arr1}
+Base.@kwdef mutable struct St_∇f{T <: Real, dims1, backend, Arr1}
+
+    check_number_type(T, "St_∇f") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     ∇f_el::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
 end
 function allocate_∇f(SD, nelem, ngl, T, backend; neqs=1)
@@ -206,8 +243,11 @@ end
 #-------------------------------------------------------------------------------------------
 # rhs Laguerre
 #-------------------------------------------------------------------------------------------
-Base.@kwdef mutable struct St_rhs_lag{T <: AbstractFloat, dims1, dims2, backend, Arr1, Arr2}
+Base.@kwdef mutable struct St_rhs_lag{T <: Real, dims1, dims2, backend, Arr1, Arr2}
 
+    check_number_type(T, "St_rhs_lag") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     RHS_lag::Arr1          = KernelAbstractions.zeros(backend,  T, dims1)
     RHS_visc_lag::Arr1     = KernelAbstractions.zeros(backend,  T, dims1)
     rhs_el_lag::Arr2       = KernelAbstractions.zeros(backend,  T, dims2)
@@ -239,8 +279,11 @@ end
 #-------------------------------------------------------------------------------------------
 # Fluxes Laguerre
 #-------------------------------------------------------------------------------------------
-Base.@kwdef mutable struct St_fluxes_lag{T <: AbstractFloat, dims1, dims2, backend, Arr1, Arr2}
+Base.@kwdef mutable struct St_fluxes_lag{T <: Real, dims1, dims2, backend, Arr1, Arr2}
 
+    check_number_type(T, "St_fluxes_lag") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     F_lag::Arr1= KernelAbstractions.zeros(backend,  T, dims1)
     G_lag::Arr1= KernelAbstractions.zeros(backend,  T, dims1)
     H_lag::Arr1= KernelAbstractions.zeros(backend,  T, dims1)
@@ -269,7 +312,11 @@ end
 #-------------------------------------------------------------------------------------------
 # Filter:
 #-------------------------------------------------------------------------------------------
-Base.@kwdef mutable struct St_filter{T <: AbstractFloat, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
+Base.@kwdef mutable struct St_filter{T <: Real, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
+
+    check_number_type(T, "St_filter") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     q_t::Arr1   = KernelAbstractions.zeros(backend,  T, dims1)
     fqf::Arr1   = KernelAbstractions.zeros(backend,  T, dims1)
     q_ti::Arr2  = KernelAbstractions.zeros(backend,  T, dims2)
@@ -336,8 +383,11 @@ end
 #-------------------------------------------------------------------------------------------
 # Laguerre filter
 #-------------------------------------------------------------------------------------------
-Base.@kwdef mutable struct St_filter_lag{T <: AbstractFloat, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
+Base.@kwdef mutable struct St_filter_lag{T <: Real, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
 
+    check_number_type(T, "St_filter_lag") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     q_t_lag::Arr1  = KernelAbstractions.zeros(backend,  T, dims1)
     fqf_lag::Arr1  = KernelAbstractions.zeros(backend,  T, dims1)
     q_ti_lag::Arr2 = KernelAbstractions.zeros(backend,  T, dims2)
@@ -403,8 +453,11 @@ end
 #-------------------------------------------------------------------------------------------
 # GPU auxiliary arrays
 #-------------------------------------------------------------------------------------------
-Base.@kwdef mutable struct St_gpuAux{T <: AbstractFloat, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
+Base.@kwdef mutable struct St_gpuAux{T <: Real, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
 
+    check_number_type(T, "St_gpuAux") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     flux_gpu::Arr1   = KernelAbstractions.zeros(backend, T, dims1)
     source_gpu::Arr2 = KernelAbstractions.zeros(backend, T, dims2)
     qbdy_gpu::Arr3   = KernelAbstractions.zeros(backend, T, dims3)
@@ -442,8 +495,11 @@ end
 #
 # GPU Laguerre
 #
-Base.@kwdef mutable struct St_gpuAux_lag{T <: AbstractFloat, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
+Base.@kwdef mutable struct St_gpuAux_lag{T <: Real, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
 
+    check_number_type(T, "St_gpuAux_lag") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     flux_lag_gpu::Arr1   = KernelAbstractions.zeros(backend, T, dims1)
     source_lag_gpu::Arr2 = KernelAbstractions.zeros(backend, T, dims2)
     qbdy_lag_gpu::Arr3   = KernelAbstractions.zeros(backend, T, dims3)
@@ -506,8 +562,11 @@ function laguerre_bc_normals_gpu(mesh, T, backend)
     return side_n_b, far_n_b
 end
 
-Base.@kwdef mutable struct St_gpuMoist{T <: AbstractFloat, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
+Base.@kwdef mutable struct St_gpuMoist{T <: Real, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
 
+    check_number_type(T, "St_gpuMoist") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     flux_micro::Arr1   = KernelAbstractions.zeros(backend, T, dims1)
     source_micro::Arr2 = KernelAbstractions.zeros(backend, T, dims2)
     adjusted::Arr3     = KernelAbstractions.zeros(backend, T, dims3)
@@ -538,8 +597,11 @@ function allocate_gpuMoist(SD, npoin, nelem, ngl, T, backend, lmoist; neqs=1)
 end
 
 
-Base.@kwdef mutable struct St_ncfArrays{T <: AbstractFloat, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
+Base.@kwdef mutable struct St_ncfArrays{T <: Real, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
 
+    check_number_type(T, "St_ncfArrays") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    
     q_el::Arr1      = KernelAbstractions.zeros(backend, T, dims1)
     q_el_pro::Arr1  = KernelAbstractions.zeros(backend, T, dims1)
     q_ghost_p::Arr2 = KernelAbstractions.zeros(backend, T, dims2)

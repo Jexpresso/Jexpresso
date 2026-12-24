@@ -117,7 +117,7 @@ end
 
     if "--jacc" in ARGS
         upload = Jexpresso._sphere_upload
-        c = (; n=15, ng=ngl, conn=upload(connijk), Je=upload(Je), ω=upload(ω),
+        c = (; n=15, rank=0, ng=ngl, conn=upload(connijk), Je=upload(Je), ω=upload(ω),
              mass=upload(M), invmass=upload(metrics.Minv), owner=upload(mesh.gip2owner),
              p2e=map(upload, Jexpresso._jacc_build_p2e(connijk, 15, 2, ngl)),
              exchange=nothing, nc=nothing, constrained=false, elem=JACC.zeros(Float64, 2, ngl, ngl, 4),
@@ -125,16 +125,35 @@ end
              reductions=Jexpresso._sphere_jacc_reductions(Float64, 15),
              crd=JACC.zeros(Float64, 3, 15), wn=JACC.zeros(Float64, 3, 15),
              corner=upload(fill(false,15)))
-        for strategy in ("conservative", "clip")
-            opts = merge(inputs, Dict(:swe_limiter => strategy))
+        @testset "DSS overwrites all columns at shared nodes" begin
+            values = reshape(Float64.(1:length(c.elem)), size(c.elem))
+            copyto!(c.elem, values)
+            sums = zeros(15, 5)
+            for eq in 1:4, e in 1:2, j in 1:ngl, i in 1:ngl
+                sums[connijk[e,i,j],eq] += values[e,i,j,eq]
+            end
+            for cols in (4, 5)
+                dst = upload(fill(NaN, 15, cols))
+                JACC.parallel_for(c.nodes, c.n, Jexpresso._jacc_sphere_dss!, c.elem, dst, c.p2e...)
+                JACC.synchronize()
+                @test Array(dst) == sums[:,1:cols]
+            end
+        end
+
+        for strategy in ("conservative", "clip"), cap in (0.0, 0.05)
+            opts = merge(inputs, Dict(:swe_limiter => strategy, :swe_umax => cap))
             wet = Jexpresso.build_sphere_wetdry(opts, Float64; verbose=false)
             expected = copy(before)
-            Jexpresso.sphere_wetdry_limit!(expected, deepcopy(wet), mesh, metrics, 0.0, sp)
-            host = (; wetdry=wet, dsgs=(rank=0,), lproject=false,
+            ref = deepcopy(wet)
+            Jexpresso.sphere_wetdry_limit!(expected, ref, mesh, metrics, 0.0, sp)
+            host = (; wetdry=wet, dsgs=nothing, lproject=false,
                     driftmax=Ref(0.0), walls=(removed=Ref(0.0),))
             state = upload(before)
             Jexpresso._sphere_stage_limiter!(state, nothing, Jexpresso.St_sphere_jacc(host,c), 0.0)
             @test Array(state) ≈ expected atol=1e-13 rtol=0
+            @test wet.capped_nodes == ref.capped_nodes
+            @test wet.max_u_before ≈ ref.max_u_before
+            @test (wet.capped_nodes > 0) == (cap > 0)
             @test strategy == "conservative" ? wet.limited_elems == 2 : wet.corrected_nodes == 1
         end
     end

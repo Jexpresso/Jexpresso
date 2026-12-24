@@ -293,3 +293,22 @@ function sphere_amr_loop!(mesh, model, met, q, inputs, directory, nparts, distri
     end
     return mesh, q, t
 end
+
+# The first state variable is gravity times depth for both full and reduced gravity.
+function sphere_depth_range_flags!(flags, mesh, q, inputs, gravity)
+    threshold = gravity * inputs[:amr_depth_range]
+    lower = gravity * get(inputs, :coarsen_depth_range, inputs[:amr_depth_range]/4)
+    0 <= lower < threshold || error("Require 0 <= :coarsen_depth_range < :amr_depth_range")
+    floor_level = inputs[:linitial_refine] ? inputs[:init_refine_lvl] : 0
+    for e in eachindex(flags)
+        lo, hi = extrema(view(q.qn, view(mesh.connijk,e,:,:,1), 1))
+        if hi - lo > threshold && mesh.ad_lvl[e] < inputs[:amr_max_level]
+            flags[e] = refine_flag
+        elseif hi - lo < lower && mesh.ad_lvl[e] > floor_level
+            flags[e] = coarsen_flag
+        else
+            flags[e] = nothing_flag
+        end
+    end
+    return flags
+end

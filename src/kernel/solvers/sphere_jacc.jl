@@ -159,20 +159,21 @@ function _sphere_jacc_constrain!(a, c, residual)
 end
 
 function _sphere_jacc_setup(p, u, inputs)
-    get(inputs, :case, "") == "north_atlantic_reduced_gravity" ||
-        error("The JACC shell path currently supports NorthAtlanticReducedGravity20S75N.")
-    p.dsgs !== nothing && p.seasonal_wind !== nothing && p.wetdry !== nothing &&
-        p.walls !== nothing && !p.sp.lfilter && p.forcing === nothing && !p.sp.lsrcder &&
-        p.SVT isa TOTAL && !p.dsgs.lelement && p.wetdry.umax == 0 ||
-        error("Use the North Atlantic DynSGS, seasonal wind, walls and wet/dry settings with no filter or speed cap.")
+    p.sp.neqs == 4 && p.SVT isa TOTAL ||
+        error("JACC on the shell requires four total shallow-water variables.")
+    p.sp.lsrcder && error("JACC shell sources must be pointwise.")
+    isdefined(@__MODULE__, :user_flux_gpu) && isdefined(@__MODULE__, :user_source_gpu) ||
+        error("Define user_flux_gpu and user_source_gpu for this spherical case.")
     mesh, mt, ds = p.mesh, p.metrics, p.dsgs
     saved = get(inputs, :_sphere_jacc_cache, nothing)
     if saved !== nothing && saved.sp === p.sp
         c = saved.cache
         copyto!(saved.u, u)
-        copyto!(c.qn, ds.qn)
-        copyto!(c.qnm1, ds.qnm1)
-        copyto!(c.qnm2, ds.qnm2)
+        if ds !== nothing
+            copyto!(c.qn, ds.qn)
+            copyto!(c.qnm1, ds.qnm1)
+            copyto!(c.qnm2, ds.qnm2)
+        end
         return saved.u, St_sphere_jacc(p, c)
     end
     _sphere_bind_device!()
@@ -183,7 +184,17 @@ function _sphere_jacc_setup(p, u, inputs)
     geom = map(_sphere_upload, (mt.dξdx, mt.dξdy, mt.dξdz, mt.dηdx, mt.dηdy, mt.dηdz))
     p2e = map(_sphere_upload, _jacc_build_p2e(mesh.connijk, n, ne, ng))
     work() = JACC.zeros(T, dims..., 4)
-    c = (; n, ne, ng, dims, geom, p2e,
+    wall_data = if ds !== nothing
+        (ds.wn, ds.corner)
+    elseif p.walls !== nothing
+        _sphere_wall_arrays(p.walls, n, T)
+    else
+        (nothing, nothing)
+    end
+    wn, corner = map(a -> a === nothing ? nothing : _sphere_upload(a), wall_data)
+    forcing = p.forcing === nothing ? nothing :
+              (; field=_sphere_upload(p.forcing.uF), state=similar(u))
+    c = (; n, ne, ng, dims, geom, p2e, wn, corner, forcing, rank=Int(MPI.Comm_rank(get_mpi_comm())),
          nodes = _sphere_launch(), elements = _sphere_launch(0),
          crd = _sphere_upload(mesh.coords), conn = _sphere_upload(mesh.connijk),
          qe = _sphere_upload(p.qe), owner = _sphere_upload(mesh.gip2owner),
@@ -191,12 +202,20 @@ function _sphere_jacc_setup(p, u, inputs)
          mass = _sphere_upload(mt.M), invmass = _sphere_upload(mt.Minv),
          exchange = _sphere_jacc_exchange(p.sp.dss, n, T),
          nc = _sphere_jacc_constraints(p.sp.nc), constrained = p.sp.nc !== nothing,
-         flux = JACC.zeros(T, dims..., 12), source = work(), gξ = work(), gη = work(),
-         elem = work(), correction = JACC.zeros(T, n, 4), μ = _sphere_upload(p.sp.μ),
-         wind = _sphere_upload(p.seasonal_wind.tau_cartesian), fnod = JACC.zeros(T, n, 4),
-         qn = _sphere_upload(ds.qn), qnm1 = _sphere_upload(ds.qnm1), qnm2 = _sphere_upload(ds.qnm2),
-         ν = _sphere_upload(ds.ν), Δ = _sphere_upload(ds.Δ), cap = _sphere_upload(ds.μstab),
-         xhat = _sphere_upload(ds.xhat), wn = _sphere_upload(ds.wn), corner = _sphere_upload(ds.corner),
+         flux = JACC.zeros(T, dims..., 12), source = work(), elem = work(),
+         gξ = p.sp.lvisc ? work() : nothing, gη = p.sp.lvisc ? work() : nothing,
+         μ = p.sp.lvisc ? _sphere_upload(p.sp.μ) : nothing,
+         Filt = p.sp.lfilter ? _sphere_upload(p.sp.Filt) : nothing,
+         correction = p.wetdry === nothing ? nothing : JACC.zeros(T, n, 4),
+         wind = p.seasonal_wind === nothing ? nothing : _sphere_upload(p.seasonal_wind.tau_cartesian),
+         fnod = ds === nothing ? nothing : JACC.zeros(T, n, 4),
+         qn = ds === nothing ? nothing : _sphere_upload(ds.qn),
+         qnm1 = ds === nothing ? nothing : _sphere_upload(ds.qnm1),
+         qnm2 = ds === nothing ? nothing : _sphere_upload(ds.qnm2),
+         ν = ds === nothing ? nothing : _sphere_upload(ds.ν),
+         Δ = ds === nothing ? nothing : _sphere_upload(ds.Δ),
+         cap = ds === nothing ? nothing : _sphere_upload(ds.μstab),
+         xhat = ds === nothing ? nothing : _sphere_upload(ds.xhat),
          reductions = _sphere_jacc_reductions(T, n), sums = zeros(T, 6))
     state = _sphere_upload(u)
     if haskey(inputs, :_sphere_forest)
@@ -218,7 +237,7 @@ function _sphere_jacc_exchange!(a, x)
 end
 
 function _sphere_jacc_dss!(a, c)
-    JACC.parallel_for(c.nodes, c.n, _jacc_sphere_dss!, c.elem, a, c.p2e..., 4)
+    JACC.parallel_for(c.nodes, c.n, _jacc_sphere_dss!, c.elem, a, c.p2e...)
     _sphere_jacc_exchange!(a, c.exchange)
     _sphere_jacc_constrain!(a, c, true)
     return nothing
@@ -258,12 +277,17 @@ function _sphere_jacc_norms!(ds, u, c)
 end
 
 function _sphere_jacc_sgs!(ds, u, c)
-    _sphere_jacc_norms!(ds, u, c)
+    local_norms = if ds.lelement
+        (; qe=c.qe, multiplier=eltype(u)(_DSGS_RELMUL[]))
+    else
+        _sphere_jacc_norms!(ds, u, c)
+        nothing
+    end
     data = (; ds.nhist, ds.hold, ds.h, ds.φwet, ds.C1, ds.Cmax, ds.Cmin, ds.cutoff,
             c.qnm1, c.qnm2, c.Δ, c.fnod, c.xhat, c.wn, c.corner)
     a = _sphere_partials!(c, _sphere_partial_sgs!, (max, max, +, +, +),
                           u, c.conn, c.ng, data, c.elem,
-                          c.ν, c.cap, ds.nφ, ds.nm)
+                          c.ν, c.cap, ds.nφ, ds.nm, local_norms)
     ds.νmax = max(ds.νmax, maximum(@view a[:,1]))
     ds.rmax = max(ds.rmax, maximum(@view a[:,2]))
     ds.νsum += sum(@view a[:,3])
@@ -283,30 +307,39 @@ function _sphere_jacc_wind!(a, u, w, t, c)
     return nothing
 end
 
+function _sphere_jacc_forcing!(a, u, p, t)
+    c, fc, wind = p.cache, p.host.forcing, p.host.seasonal_wind
+    if fc !== nothing
+        JACC.parallel_for(c.nodes, c.n, _sphere_forcing_node!, a, u, c.qe,
+                          c.forcing.field, fc.νr, fc.νh)
+    end
+    wind === nothing || _sphere_jacc_wind!(a, u, wind, t, c)
+    return nothing
+end
+
 function _sphere_ode_rhs!(du, u, p::St_sphere_jacc, t)
-    c, ds, wind = p.cache, p.host.dsgs, p.host.seasonal_wind
-    fill!(du, zero(eltype(du)))
+    c, ds = p.cache, p.host.dsgs
     JACC.parallel_for(c.elements, c.dims, _jacc_sphere_volume!, u, c.qe, c.crd, c.conn,
                       c.flux, c.source, 4, nothing, false)
     JACC.parallel_for(c.elements, c.dims, _jacc_sphere_divergence!, c.flux, c.source,
                       c.geom..., c.dψ, c.elem, c.ng, 4)
-    if ds.due
+    if ds !== nothing && ds.due
         fill!(c.fnod, zero(eltype(u)))
-        _sphere_jacc_wind!(c.fnod, u, wind, t, c)
+        _sphere_jacc_forcing!(c.fnod, u, p, t)
         _sphere_jacc_sgs!(ds, u, c)
     end
-    JACC.parallel_for(c.elements, c.dims, _jacc_sphere_visc_grad!, u, c.conn, c.geom...,
-                      c.Je, c.dψ, c.ω, c.gξ, c.gη, c.μ, c.ν, c.ng, 4)
+    if c.μ !== nothing
+        JACC.parallel_for(c.elements, c.dims, _jacc_sphere_visc_grad!, u, c.conn, c.geom...,
+                          c.Je, c.dψ, c.ω, c.gξ, c.gη, c.μ, c.ν, c.ng, 4)
+    end
     JACC.parallel_for(c.elements, c.dims, _jacc_sphere_residual!, c.elem, c.gξ, c.gη,
                       c.Je, c.dψ, c.ω, c.ng, 4)
     _sphere_jacc_dss!(du, c)
-    _sphere_jacc_wind!(du, u, wind, t, c)
+    _sphere_jacc_forcing!(du, u, p, t)
     return nothing
 end
 
-function _sphere_stage_limiter!(u, integrator, p::St_sphere_jacc, t)
-    c, host = p.cache, p.host
-    w = host.wetdry
+function _sphere_jacc_floor!(u, c, w)
     comm = get_mpi_comm()
     correct = false
     if w.conservative
@@ -322,7 +355,7 @@ function _sphere_stage_limiter!(u, integrator, p::St_sphere_jacc, t)
     end
     a = _sphere_partials!(c, _sphere_partial_floor!, (min, +, +, +),
                           u, c.correction, correct,
-                          c.mass, c.owner, host.dsgs.rank, w.phimin)
+                          c.mass, c.owner, c.rank, w.phimin)
     lowest = MPI.Allreduce(minimum(@view a[:,1]), MPI.MIN, comm)
     w.min_h_before = min(w.min_h_before, lowest/w.g)
     scale = one(eltype(u))
@@ -336,11 +369,33 @@ function _sphere_stage_limiter!(u, integrator, p::St_sphere_jacc, t)
         w.corrected_nodes += Int(sum(@view a[:,4]))
         w.volume_redistributed += deficit/w.g
     end
-    a = _sphere_partials!(c, _sphere_partial_project!, (max, max),
-                          u, c.crd, c.wn, c.corner,
-                          w.phimin, scale, lowest < w.phimin, host.lproject)
-    host.driftmax[] = max(host.driftmax[], maximum(@view a[:,1]))
-    host.walls.removed[] = max(host.walls.removed[], maximum(@view a[:,2]))
+    return scale, lowest < w.phimin
+end
+
+function _sphere_stage_limiter!(u, integrator, p::St_sphere_jacc, t)
+    _sphere_jacc_limit!(u, p, true)
+end
+
+function _sphere_jacc_limit!(u, p, record_drift)
+    c, host = p.cache, p.host
+    w = host.wetdry
+    if w !== nothing || host.lproject || host.walls !== nothing
+        scale, correct = w === nothing ? (one(eltype(u)), false) : _sphere_jacc_floor!(u, c, w)
+        floor = w === nothing ? zero(eltype(u)) : w.phimin
+        cap = w !== nothing && w.umax > 0 ? (; w.umax, c.owner, c.rank) : nothing
+        ops = cap === nothing ? (max, max) : (max, max, +, max)
+        a = _sphere_partials!(c, _sphere_partial_project!, ops, u, c.crd, c.wn, c.corner,
+                              floor, scale, correct, host.lproject, cap)
+        # As on the CPU, measure radial drift at RK stages only.
+        record_drift && (host.driftmax[] = max(host.driftmax[], maximum(@view a[:,1])))
+        if host.walls !== nothing
+            host.walls.removed[] = max(host.walls.removed[], maximum(@view a[:,2]))
+        end
+        if cap !== nothing
+            w.capped_nodes += Int(sum(@view a[:,3]))
+            w.max_u_before = max(w.max_u_before, maximum(@view a[:,4]))
+        end
+    end
     if c.constrained
         _sphere_jacc_constrain!(u, c, false)
         host.lproject && JACC.parallel_for(c.nodes, c.n, _sphere_reproject!, u, c.crd)
@@ -349,11 +404,27 @@ function _sphere_stage_limiter!(u, integrator, p::St_sphere_jacc, t)
 end
 
 function _sphere_step_limiter!(u, integrator, p::St_sphere_jacc, t)
-    _sphere_stage_limiter!(u, integrator, p, t)
-    c, ds = p.cache, p.host.dsgs
-    JACC.parallel_for(c.nodes, c.n, _sphere_history_node!, u, c.qn, c.qnm1, c.qnm2)
-    ds.nhist = min(ds.nhist + 1, 1000)
-    ds.due = true
+    c, ds, fc = p.cache, p.host.dsgs, p.host.forcing
+    if c.Filt !== nothing
+        # The RHS has finished with the source and element workspaces.
+        JACC.parallel_for(c.elements, c.dims, _sphere_filter_ξ!, c.source, u, c.conn, c.Filt, c.ng)
+        JACC.parallel_for(c.elements, c.dims, _sphere_filter_η!, c.elem, c.source, c.Filt,
+                          c.ng, c.ω, c.Je)
+        _sphere_jacc_dss!(u, c)
+    end
+    _sphere_jacc_limit!(u, p, false)
+    if fc !== nothing
+        # Draw once per step with the same host RNG and normalization as the CPU.
+        JACC.synchronize()
+        copyto!(c.forcing.state, u)
+        sphere_forcing_step!(fc, c.forcing.state, p.host.mesh, p.host.metrics, p.host.sp)
+        copyto!(c.forcing.field, fc.uF)
+    end
+    if ds !== nothing
+        JACC.parallel_for(c.nodes, c.n, _sphere_history_node!, u, c.qn, c.qnm1, c.qnm2)
+        ds.nhist = min(ds.nhist + 1, 1000)
+        ds.due = true
+    end
     return nothing
 end
 
@@ -361,8 +432,10 @@ function _sphere_monitor_state!(mon, u, p::St_sphere_jacc)
     c, ds = p.cache, mon.dsgs
     JACC.synchronize()
     copyto!(mon.q.qn, u)
-    copyto!(ds.qnm1, c.qnm1)
-    copyto!(ds.qnm2, c.qnm2)
-    copyto!(ds.ν, c.ν)
+    if ds !== nothing
+        copyto!(ds.qnm1, c.qnm1)
+        copyto!(ds.qnm2, c.qnm2)
+        copyto!(ds.ν, c.ν)
+    end
     return mon.q.qn
 end

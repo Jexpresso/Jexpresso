@@ -466,24 +466,30 @@ function sphere_wetdry_limit!(u::AbstractMatrix{T}, wetdry::St_sphere_wetdry{T},
         capped = 0
         maxu = zero(T)
         @inbounds for ip in 1:npoin
-            phi = u[ip,1]
-            momentum = sqrt(u[ip,2]^2 + u[ip,3]^2 + u[ip,4]^2)
-            speed = momentum/max(phi, floatmin(T))
-            if speed > wetdry.umax
-                ratio = wetdry.umax/speed
-                u[ip,2] *= ratio
-                u[ip,3] *= ratio
-                u[ip,4] *= ratio
-                if mesh.gip2owner[ip] == rank
-                    capped += 1
-                    maxu = max(maxu, speed)
-                end
+            speed = _sphere_cap_node!(ip, u, wetdry.umax)
+            if speed > wetdry.umax && mesh.gip2owner[ip] == rank
+                capped += 1
+                maxu = max(maxu, speed)
             end
         end
         wetdry.capped_nodes += capped
         wetdry.max_u_before = max(wetdry.max_u_before, maxu)
     end
     return nothing
+end
+
+@inline function _sphere_cap_node!(ip, u, umax)
+    @inbounds begin
+        momentum = sqrt(u[ip,2]^2 + u[ip,3]^2 + u[ip,4]^2)
+        speed = momentum/max(u[ip,1], floatmin(eltype(u)))
+        if speed > umax
+            ratio = umax/speed
+            for j in 2:4
+                u[ip,j] *= ratio
+            end
+        end
+    end
+    return speed
 end
 
 function report_sphere_wetdry!(wetdry::St_sphere_wetdry, verbose::Bool)

@@ -717,8 +717,7 @@ function snap_nodes_to_exact_geometry!(mesh::St_mesh, lgl, inputs::Dict{Symbol,A
             r = sqrt(mesh.x[ip]^2 + mesh.y[ip]^2 + mesh.z[ip]^2)
             s = R/r
             mesh.x[ip] *= s; mesh.y[ip] *= s; mesh.z[ip] *= s
-            mesh.lon[ip] = atan(mesh.y[ip], mesh.x[ip])
-            mesh.lat[ip] = asin(clamp(mesh.z[ip]/R, -1.0, 1.0))
+            mesh.lon[ip], mesh.lat[ip] = _shell_lonlat(mesh.x[ip], mesh.y[ip], mesh.z[ip])
         end
     end
 
@@ -1007,8 +1006,7 @@ function _sync_shell_nodes!(mesh, comm)
     assemble_mpi!(xyz, setup_assembler(mesh.SD, xyz, mesh.ip2gip, mesh.gip2owner))
     for ip in 1:mesh.npoin
         mesh.x[ip], mesh.y[ip], mesh.z[ip] = xyz[ip,1], xyz[ip,2], xyz[ip,3]
-        mesh.lon[ip] = atan(xyz[ip,2], xyz[ip,1])
-        mesh.lat[ip] = asin(clamp(xyz[ip,3]/mesh.radius, -1.0, 1.0))
+        mesh.lon[ip], mesh.lat[ip] = _shell_lonlat(xyz[ip,1], xyz[ip,2], xyz[ip,3])
     end
     return
 end

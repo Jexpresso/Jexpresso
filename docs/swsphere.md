@@ -1,8 +1,8 @@
 # SWsphere technical reference
 
 The [SWsphere run guide](../problems/ShallowWater/SWsphere/README.md) covers
-installation, CPU and MPI launches, initial refinement and a short AMR
-example. This reference describes the global Galewsky jet on the cubed
+installation, CPU, MPI and [GPU launches](sphere_jacc.md), initial refinement
+and a short AMR example. This reference describes the global Galewsky jet on the cubed
 sphere. The six-day benchmark uses the fixed mesh in
 [user_inputs.jl](../problems/ShallowWater/SWsphere/user_inputs.jl).
 The [ten-day test](../test/CI-runs/ShallowWater/SWsphere/README.md) uses
@@ -25,7 +25,8 @@ edge, 600 quadrilaterals and 602 vertices.
 
 * `src/kernel/mesh/mesh.jl` — `mod_mesh_read_gmsh!` sets `mesh.lmanifold`,
   interpolates the LGL nodes in (x,y,z) and snaps them onto the shell
-  (`project_nodes_to_shell!`).
+  (`project_nodes_to_shell!`). Latitude is `atan(z, hypot(x, y))` so a
+  roundoff error in the radius cannot tilt the output basis at a pole.
 * `src/kernel/mesh/sphere_metrics.jl` — the **metric terms of the manifold**
   (contravariant basis, surface Jacobian) and the diagonal mass matrix.
 * `src/kernel/operators/sphere_rhs.jl` — the **SEM right-hand side**: surface
@@ -33,6 +34,8 @@ edge, 600 quadrilaterals and 602 vertices.
   `δν∇ₛ²(φu)` in weak form, and the modal filter.
 * `src/kernel/solvers/sphere_time_loop.jl` — **CarpenterKennedy2N54**, with the Lagrange
   projection applied after every stage, CFL time step, diagnostics and output.
+* [JACC integration](sphere_jacc.md) — device storage, modal filtering,
+  MPI exchange and nonconforming interfaces on one or more GPUs.
 * [initialize.jl](../problems/ShallowWater/SWsphere/initialize.jl) — the Galewsky et al. (2004) jet.
 * [user_flux.jl](../problems/ShallowWater/SWsphere/user_flux.jl) and
   [user_source.jl](../problems/ShallowWater/SWsphere/user_source.jl) — the fluxes and sources.

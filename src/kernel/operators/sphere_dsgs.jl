@@ -255,15 +255,7 @@ function build_sphere_dsgs(mesh, metrics, inputs, q0::AbstractMatrix, Δt::Real,
         r = sqrt(crd[1,ip]^2 + crd[2,ip]^2 + crd[3,ip]^2)
         xhat[1,ip] = crd[1,ip]/r; xhat[2,ip] = crd[2,ip]/r; xhat[3,ip] = crd[3,ip]/r
     end
-    wn = zeros(TF, 3, npoin); corner = fill(false, npoin)
-    if walls !== nothing
-        for (k, ip) in enumerate(walls.nodes)
-            wn[1,ip] = walls.normal[1,k]; wn[2,ip] = walls.normal[2,k]; wn[3,ip] = walls.normal[3,k]
-        end
-        for ip in walls.corners
-            corner[ip] = true
-        end
-    end
+    wn, corner = _sphere_wall_arrays(walls, npoin, TF)
 
     q = Matrix{TF}(q0[1:npoin, 1:4])
     ds = St_sphere_dsgs{TF}(C1, Cmax, Cmin, cut, norms == "element", norms == "domain",
@@ -356,21 +348,21 @@ function _sphere_dsgs_norms!(ds::St_sphere_dsgs{TF}, q, qe, M, gip2owner, rank::
 end
 
 function _sphere_dsgs_denominators!(ds::St_sphere_dsgs{TF}, φ̄, dφ, dm) where {TF}
-    φs  = max(φ̄, ds.φwet)
-    rel = TF(1.0e-3)
-    ds.nφ = _dsgs_denom(dφ, rel*φs) + TF(1.0e-16)
-    ds.nm = _dsgs_denom(dm, rel*φs*sqrt(φs)) + TF(1.0e-16)
+    ds.nφ, ds.nm = _sphere_norm_scales(φ̄, dφ, dm, ds.φwet, TF(_DSGS_RELMUL[]))
     return nothing
 end
 
-# ν_e of one element, from ds.del (its own ∇ₛ·F − S at its nodes), the step
-# history and the nodal forcing. Called inside the element loop of the RHS
-# kernel on a due call, after the element's divergence and before its
-# viscous term.
-@inline function _sphere_dsgs_element!(ds::St_sphere_dsgs{TF}, iel::Int, q, qe, connijk, ngl::Int) where {TF}
-    φwet = ds.φwet
-    nφ = ds.nφ; nm = ds.nm
-    @inbounds if ds.lelement
+@inline function _sphere_norm_scales(φ̄, dφ, dm, φwet::TF, multiplier) where {TF}
+    φs = max(φ̄, φwet)
+    rel = TF(1.0e-3)
+    nφ = _dsgs_denom(dφ, rel*φs, multiplier) + TF(1.0e-16)
+    nm = _dsgs_denom(dm, rel*φs*sqrt(φs), multiplier) + TF(1.0e-16)
+    return nφ, nm
+end
+
+# Pass the configured floor explicitly so device code never reads a host Ref.
+@inline function _sphere_element_norms(q, qe, connijk, iel, ngl, φwet::TF, multiplier) where {TF}
+    @inbounds begin
         # element norms: the same statistics over the element's own nodes
         n = 0; sφ = zero(TF); sd = zero(TF); sx = zero(TF); sy = zero(TF); sz = zero(TF)
         for j = 1:ngl, i = 1:ngl
@@ -387,10 +379,18 @@ end
             dm = max(dm, sqrt((q[ip,2] - qe[ip,2] - mx)^2 + (q[ip,3] - qe[ip,3] - my)^2 +
                               (q[ip,4] - qe[ip,4] - mz)^2))
         end
-        φs  = max(φ̄, φwet)
-        rel = TF(1.0e-3)
-        nφ = _dsgs_denom(dφ, rel*φs) + TF(1.0e-16)
-        nm = _dsgs_denom(dm, rel*φs*sqrt(φs)) + TF(1.0e-16)
+    end
+    return _sphere_norm_scales(φ̄, dφ, dm, φwet, multiplier)
+end
+
+# ν_e of one element, from ds.del (its own ∇ₛ·F − S at its nodes), the step
+# history and the nodal forcing. Called inside the element loop of the RHS
+# kernel on a due call, after the element's divergence and before its
+# viscous term.
+@inline function _sphere_dsgs_element!(ds::St_sphere_dsgs{TF}, iel::Int, q, qe, connijk, ngl::Int) where {TF}
+    nφ, nm = ds.nφ, ds.nm
+    if ds.lelement
+        nφ, nm = _sphere_element_norms(q, qe, connijk, iel, ngl, ds.φwet, TF(_DSGS_RELMUL[]))
     end
     ν, νres, νcap, ratio = _sphere_dsgs_coefficient(ds, iel, q, connijk, ngl, nφ, nm)
     if ν > ds.μstab[iel]
@@ -477,4 +477,18 @@ function sphere_dsgs_report!(ds::St_sphere_dsgs{TF}, verbose::Bool) where {TF}
     ds.νmax = zero(TF); ds.rmax = zero(TF); ds.νsum = zero(TF)
     ds.ncap = 0; ds.nstab = 0; ds.nel = 0
     return nothing
+end
+
+# Dense wall data for the element sensor and device projection.
+function _sphere_wall_arrays(walls, npoin, ::Type{TF}) where {TF}
+    wn = zeros(TF, 3, npoin); corner = fill(false, npoin)
+    if walls !== nothing
+        for (k, ip) in enumerate(walls.nodes)
+            wn[1,ip] = walls.normal[1,k]; wn[2,ip] = walls.normal[2,k]; wn[3,ip] = walls.normal[3,k]
+        end
+        for ip in walls.corners
+            corner[ip] = true
+        end
+    end
+    return wn, corner
 end

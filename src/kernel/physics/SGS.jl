@@ -703,8 +703,8 @@ end
 # RHS call in _dsgs_residual_rhs! (rhs.jl).
 const _DSGS_RELMUL = Ref(1000.0)
 
-@inline _dsgs_denom(spread::TT, fl::TT) where {TT<:AbstractFloat} =
-    max(spread, TT(_DSGS_RELMUL[])*fl)
+@inline _dsgs_denom(spread::TT, fl::TT, multiplier=TT(_DSGS_RELMUL[])) where {TT<:AbstractFloat} =
+    max(spread, multiplier*fl)
 
 # :dsgs_cutoff — a smoothness cutoff on the NORMALIZED residual.
 #

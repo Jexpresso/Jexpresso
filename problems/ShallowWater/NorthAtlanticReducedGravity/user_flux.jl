@@ -24,34 +24,26 @@ end
 function user_flux!(F, G, H, SD::NSD_2D, q, qe,
                     mesh::St_mesh, ::CL, ::TOTAL; neqs=4, ip=1)
 
-    φ  = q[1]
-    φu = q[2]
-    φv = q[3]
-    φw = q[4]
-
-    u = _atlantic_uvel(φ, φu)
-    v = _atlantic_uvel(φ, φv)
-    w = _atlantic_uvel(φ, φw)
-    p = 0.5*φ*φ
-
-    F[1] = φu
-    G[1] = φv
-    H[1] = φw
-
-    F[2] = φu*u + p
-    G[2] = φu*v
-    H[2] = φu*w
-
-    F[3] = φv*u
-    G[3] = φv*v + p
-    H[3] = φv*w
-
-    F[4] = φw*u
-    G[4] = φw*v
-    H[4] = φw*w + p
+    flux = _atlantic_flux(q)
+    @inbounds for eq in 1:4
+        F[eq], G[eq], H[eq] = flux[3eq-2], flux[3eq-1], flux[3eq]
+    end
+    return nothing
 end
 
 function user_flux!(F, G, H, SD::NSD_2D, q, qe,
                     mesh::St_mesh, ::CL, ::PERT; neqs=4, ip=1)
     user_flux!(F, G, H, SD, q, qe, mesh, CL(), TOTAL(); neqs=neqs, ip=ip)
+end
+
+@inline user_flux_gpu(q, qe, constants, lpert) = _atlantic_flux(q)
+
+@inline function _atlantic_flux(q)
+    φ, φu, φv, φw = q[1], q[2], q[3], q[4]
+    u, v, w = _atlantic_uvel(φ, φu), _atlantic_uvel(φ, φv), _atlantic_uvel(φ, φw)
+    p = 0.5*φ*φ
+    return φu, φv, φw,
+           φu*u+p, φu*v, φu*w,
+           φv*u, φv*v+p, φv*w,
+           φw*u, φw*v, φw*w+p
 end

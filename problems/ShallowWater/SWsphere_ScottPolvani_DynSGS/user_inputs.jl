@@ -245,7 +245,6 @@ function user_inputs()
         # covers the spin-up (the energy grows linearly to t ≈ 500 rotations,
         # paper Fig. 1) at ~70 steps per rotation. Raise nrot for equilibrium.
         #---------------------------------------------------------------------------
-        :ode_solver           => SSPRK33(),
         :ode_solver           => CarpenterKennedy2N54(),
         :lcfl_dt              => true,           # take Δt from the CFL condition
         # SP_CFL overrides, like SP_NROT. MEASURED with CarpenterKennedy2N54 on
@@ -272,7 +271,7 @@ function user_inputs()
         # is scale-selective (∇⁸ hyperdiffusion).
         #
         # DynSGS (Marras, Nazarov & Giraldo 2015, JCP 301:77-101, as run by the
-        # flat cases with :visc_model => DSGS()) is selective in SPACE and TIME
+        # flat cases with :visc_model => DSGS_SW()) is selective in SPACE and TIME
         # instead: per element,
         #
         #   ν_e = max(0, min( C₂ Δ (|u|+√φ) ,  C₁ Δ² max_i ‖R_i‖∞,e/‖q_i-⟨q_i⟩‖∞ ))
@@ -290,25 +289,19 @@ function user_inputs()
         # The filter is OFF: DynSGS is meant to carry the grid scale by
         # itself. Switch it back on if a run shows grid-scale noise in ζ.
         #
-        #   :dsgs_C1, :dsgs_C2   the paper's 1.0 and 0.5
-        #   :dsgs_floor          floor of the normalisation, as a fraction of
-        #                        the natural scales φ̄ and φ̄√φ̄ (see the module
-        #                        header for why a resting layer needs one)
-        #   :ldsgs_global_norms  domain norms instead of rank-local (costs
-        #                        Allreduces every RHS call)
-        #
+        # Rank-local residual norms use a floor of 0.001 times the reference scale.
         # The diagnostics print max/mean ν_e and the fraction of elements at
         # the cap every :ndiagnostics_prints steps, and the VTK files carry
-        # dsgs_nu (the largest ν_e among the elements at each node).
+        # mu_dsgs (the largest ν_e among the elements at each node).
         #---------------------------------------------------------------------------
         :lvisc                => true,
-        :visc_model           => DSGS(),
+        :visc_model           => DSGS_SW(),
         :ivisc_equations      => [2, 3, 4],
         :μ                    => [0.0, 1.0, 1.0, 1.0],
         :dsgs_C1              => 1.0,
-        :dsgs_C2              => 0.5,
-        :dsgs_floor           => 1.0e-3,
-        :ldsgs_global_norms   => false,
+        :dsgs_Cmax            => 0.5,
+        :dsgs_rel             => 1.0e-3,
+        :dsgs_norms           => "rank",
         :lfilter              => false,
         :filter_alpha         => 0.05,
         :filter_order         => 8,

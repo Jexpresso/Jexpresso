@@ -13,6 +13,15 @@ const partition = JE.je_partition(comm)
     user_input_file = "test/test_sphere_amr.jl"
 end
 
+@testset "Shell latitude near the poles" begin
+    R = 6.37122e6
+    for z in (-prevfloat(R), prevfloat(R)), x in (0.0, 1.0e-3)
+        _, lat = JE._shell_lonlat(x, 0.0, z)
+        @test sin(lat) ≈ sign(z)
+        @test cos(lat) ≈ x / hypot(x, z) atol=2eps()
+    end
+end
+
 @testset "Shell mass used for volume correction" begin
     q = ones(6,4)
     weights = [1.0; fill(eps()/4, 4); 1.0]

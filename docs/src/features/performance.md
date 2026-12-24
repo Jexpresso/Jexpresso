@@ -95,6 +95,74 @@ peak memory during repartitioning and long-term stability require separate
 measurements. The nested-interface regression exercises two dependency
 levels on a constructed mesh.
 
+### Base grid and dynamic AMR timings
+
+These measurements compare the same basin inputs on the same GPUs with
+the North Atlantic implementation at `980163ad0`. The fixed-grid case
+used 26,968 elements and a 500 s step. The dynamic case used a 50 s step,
+one refinement level and a 0.05 m depth range threshold. Both AMR runs
+followed the same mesh sequence, ending at 41,233 elements.
+
+| Workload | GPUs | Before | Shared solver |
+|---|---:|---:|---:|
+| Fixed grid (ms/step) | 1 | 17.44 | 17.16 |
+| Fixed grid (ms/step) | 2 | 9.04 | 9.01 |
+| AMR integration (ms/step) | 1 | 23.10 | 22.53 |
+| AMR integration (ms/step) | 2 | 12.89 | 12.67 |
+| AMR including mesh changes (s) | 1 | 116.28 | 109.60 |
+| AMR including mesh changes (s) | 2 | 76.06 | 65.87 |
+
+Fixed-grid timings use the median of 20-step blocks on the slowest
+rank. After 30 warm-up steps, the two versions alternated in four rounds,
+reversing the order each round. Each turn ran ten blocks. The first
+block after each handoff allowed the GPU clocks to settle, leaving
+36 blocks per version and GPU count. The two-GPU difference is smaller
+than the variation across rounds. At step 830 the conservative state,
+depth, Cartesian velocity, vorticity and DynSGS viscosity all matched
+the original version exactly at each GPU count.
+
+The AMR runs used ten windows of 25 steps, with the first two windows
+excluded from timing. Integration times cover steps 2 through 25 in
+each remaining window. Elapsed times include all 200 steps, adaptation,
+repartitioning, state transfer and rebuilding device data. Both AMR runs
+disabled VTK output. Host-side mesh operations dominate at this
+frequency. Their cost varies between runs.
+
+## SWsphere on one and two GPUs
+
+The Galewsky case used the 600-element cubed sphere, fifth-order elements,
+FP64, CarpenterKennedy2N54, the modal filter and constant momentum
+diffusion. Each MPI rank used one RTX 3090 with one Julia thread and one
+BLAS thread. The reference used one CPU rank. The errors below are the
+largest absolute differences at any saved time and element node. The
+velocity column takes the maximum over eastward, northward and radial
+components.
+
+| Run | GPUs | Depth (m) | Velocity (m/s) | Vorticity (1/s) |
+|---|---:|---:|---:|---:|
+| Six days, fixed mesh | 1 | 2.84e-10 | 3.20e-11 | 1.09e-16 |
+| Six days, fixed mesh | 2 | 1.91e-10 | 1.84e-11 | 7.15e-17 |
+| Eight hours, dynamic AMR | 1 | 1.78e-10 | 4.83e-12 | 2.45e-17 |
+| Eight hours, dynamic AMR | 2 | 1.87e-10 | 4.81e-12 | 2.98e-17 |
+
+The six-day run used the CFL step, 2,420 steps and 49 frames including
+the initial state. POD was enabled with PNG output disabled. All three
+runs had a final relative mass change of 2.38e-11 and a peak absolute
+radial velocity below 3.4e-14 m/s.
+
+The [AMR run](../../../problems/ShallowWater/SWsphere/README.md#adaptive-mesh-refinement)
+used a 30 s step, a 100 m refinement threshold and a 25 m coarsening
+threshold. Set `:amr_freq => 120`, `:tend => 28800.0` and
+`:ndiagnostics_outputs => 16` for hourly checks and half-hourly output.
+The first check refined the mesh to 840 elements with 720 hanging nodes.
+The next six checks retained the mesh. All 17 saved forests matched the
+CPU reference byte for byte. Two GPUs exchanged 133 additional constraint
+nodes per rank.
+
+CUDA.jl reported zero device allocations across all 14,424 RHS calls
+in the eight-hour single- and dual-GPU tests, including the first five
+calls on each rank. The six-day run omitted allocation instrumentation.
+
 ## Single-core CPU benchmark
 
 This single-core comparison uses a Fortran atmospheric model as a

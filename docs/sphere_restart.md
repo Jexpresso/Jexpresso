@@ -27,10 +27,14 @@ segments follow great circles.
 A shell case using `:lamr` defines
 `user_sphere_adapt_flags!(flags, mesh, q, inputs, t)`. Fill the local
 element flags with `refine_flag`, `coarsen_flag` or `nothing_flag`.
-The North Atlantic hook measures the range of layer thickness over
-each element. It refines above `:amr_depth_range` metres and requests
-coarsening below one quarter of the threshold, respecting the initial
-level and `:amr_max_level`. Coarsening requires a full sibling family.
+SWsphere and the 20°S–75°N North Atlantic case call
+`sphere_depth_range_flags!` with their respective gravity constants.
+It divides the element's nodal geopotential range by gravity to obtain
+the depth range in metres. It refines above `:amr_depth_range` and requests
+coarsening below `:coarsen_depth_range` (one quarter of the refinement
+threshold when omitted). Keep the lower threshold nonnegative and strictly
+below the upper one. The initial level and `:amr_max_level` bound the
+decision. Coarsening requires a full sibling family.
 
 The surface solver assembles a shared fine node once. The transpose
 of the half-edge interpolation folds its residual and mass onto the

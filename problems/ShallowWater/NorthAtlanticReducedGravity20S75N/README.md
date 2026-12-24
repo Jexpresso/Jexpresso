@@ -79,6 +79,8 @@ Check that the `JACC shell rank=` lines show a different device for each
 rank. After the first step the test checks for new GPU allocations in the
 right-hand side. Look for `allocs=[0, 0]` and `bytes=[0, 0]` in `JACC_TEST`.
 
+For a cluster launch, see [Multiple nodes](#multiple-nodes).
+
 ### What to look at
 
 For `--amr-l2`, the log should show three `Shell AMR` lines. At each of
@@ -144,12 +146,11 @@ For `0.125 m ≤ Δh ≤ 0.5 m`, the rule requests no change. Mesh balancing
 can still refine an unmarked neighbor. The first check occurs after
 `:amr_start_time` seconds plus one check interval. The default delay is zero.
 
-To change the ratio or the indicator itself, edit `user_sphere_adapt_flags!`
-in [initialize.jl](initialize.jl). For example, replace `threshold/4` with
-`threshold/2` to coarsen below 0.25 m while keeping the 0.5 m refinement
-threshold. Keep the level checks and the factor `ATLANTIC_GPRIME` when
-comparing a depth range with the stored geopotential. Coarsening requires
-all four siblings to qualify.
+To coarsen below 0.25 m while keeping the 0.5 m refinement threshold,
+add `:coarsen_depth_range => 0.25`. Otherwise the coarsening threshold
+is one quarter of the refinement threshold. All four siblings must
+qualify. For a different indicator, edit `user_sphere_adapt_flags!` in
+[initialize.jl](initialize.jl) and keep the level checks.
 
 ### Short run settings
 
@@ -214,6 +215,12 @@ CUDA_VISIBLE_DEVICES=0,1 julia --project="$JE_GPU" -e '
     code = "import CUDA; using Jexpresso; Jexpresso.run_case(\"ShallowWater\", \"NorthAtlanticReducedGravity20S75N\")"
     run(`$(MPI.mpiexec()) -n 2 $(Base.julia_cmd()) --project=$env -e $code`)'
 ```
+
+### Multiple nodes
+
+Use the [multi-node Slurm example](../../../docs/sphere_jacc.md#multi-gpu-runs-across-nodes)
+with `JE_CASE=NorthAtlanticReducedGravity20S75N`. Check `:tend` before
+submission. Only single-node GPU runs have been validated.
 
 ## Output
 

@@ -1387,6 +1387,9 @@ function _is_curved_surface(node_coords; rtol = 1.0e-6)
     return λ[1] > rtol*λ[3]
 end
 
+# atan with the horizontal radius preserves latitude near either pole.
+@inline _shell_lonlat(x, y, z) = (atan(y, x), atan(z, hypot(x, y)))
+
 #---------------------------------------------------------------------------------
 # Snap every node of a spherical shell radially onto the sphere and fill
 # (lon, lat).
@@ -1449,8 +1452,7 @@ function project_nodes_to_shell!(mesh::St_mesh, inputs::Dict{Symbol,Any}; root_r
             dmax = max(dmax, abs(r - mesh.radius))
             mesh.x[ip] *= s; mesh.y[ip] *= s; mesh.z[ip] *= s
         end
-        mesh.lon[ip] = atan(mesh.y[ip], mesh.x[ip])
-        mesh.lat[ip] = asin(clamp(mesh.z[ip]/mesh.radius, -1.0, 1.0))
+        mesh.lon[ip], mesh.lat[ip] = _shell_lonlat(mesh.x[ip], mesh.y[ip], mesh.z[ip])
     end
 
     if lproject
@@ -1658,8 +1660,7 @@ function remap_cubed_sphere_nodes!(mesh::St_mesh, inputs::Dict{Symbol,Any})
         X, Y, Z = R*nx, R*ny, R*nz
         dmax = max(dmax, sqrt((X-x)^2 + (Y-y)^2 + (Z-z)^2))
         mesh.x[ip], mesh.y[ip], mesh.z[ip] = X, Y, Z
-        mesh.lon[ip] = atan(Y, X)
-        mesh.lat[ip] = asin(clamp(Z/R, -1.0, 1.0))
+        mesh.lon[ip], mesh.lat[ip] = _shell_lonlat(X, Y, Z)
     end
 
     println_rank(string(" #   cubed-sphere remap: ", from, " → ", to,

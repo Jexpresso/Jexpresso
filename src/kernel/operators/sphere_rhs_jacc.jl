@@ -19,17 +19,17 @@ function _jacc_build_p2e(connijk, npoin::Int, nelem::Int, ngl::Int)
               " got ", ptr[npoin+1]-1, " entries for ", ntot, " element nodes.")
 
     cursor = copy(ptr)
-    pel = Vector{Int}(undef, ntot)     # not `pi`: that is Base.pi
-    pix = Vector{Int}(undef, ntot)
-    pjy = Vector{Int}(undef, ntot)
+    # The four equation blocks share the same local node offsets.
+    nodes = LinearIndices((nelem, ngl, ngl))
+    offsets = Vector{Int}(undef, ntot)
     @inbounds for iel = 1:nelem, j = 1:ngl, i = 1:ngl
         ip = connijk[iel,i,j]
         m  = cursor[ip]
-        pel[m] = iel; pix[m] = i; pjy[m] = j
+        offsets[m] = nodes[iel,i,j]
         cursor[ip] = m + 1
     end
 
-    return ptr, pel, pix, pjy
+    return ptr, offsets
 end
 
 function _jacc_sphere_volume!(iel, i, j, q, qe, coords, connijk,
@@ -63,7 +63,7 @@ function _jacc_sphere_visc_grad!(iel, i, j, q, connijk,
 
     @inbounds for ieq = 1:neq
 
-        ν = μ[ieq]*νel[iel]
+        ν = νel === nothing ? μ[ieq] : μ[ieq]*νel[iel]
         if ν <= zero(T)
             gξ[iel, i, j, ieq] = zero(T)
             gη[iel, i, j, ieq] = zero(T)
@@ -126,27 +126,33 @@ end
 function _jacc_sphere_residual!(iel, i, j, rhs_el, gξ, gη, Je, dψ, ω, ngl, neq)
     @inbounds for ieq = 1:neq
         t = zero(eltype(rhs_el))
-        for k = 1:ngl
-            t += dψ[i, k]*gξ[iel, k, j, ieq] + dψ[j, k]*gη[iel, i, k, ieq]
+        if gξ !== nothing
+            for k = 1:ngl
+                t += dψ[i, k]*gξ[iel, k, j, ieq] + dψ[j, k]*gη[iel, i, k, ieq]
+            end
         end
         rhs_el[iel,i,j,ieq] = -ω[i]*ω[j]*Je[iel,i,j]*rhs_el[iel,i,j,ieq] - t
     end
     return nothing
 end
 
-function _jacc_sphere_dss!(ip, rhs_el, RHS, p2e_ptr, p2e_e, p2e_i, p2e_j, neq)
-
-    T = eltype(RHS)
-
-    @inbounds lo = p2e_ptr[ip]
-    @inbounds hi = p2e_ptr[ip+1] - 1
-
-    @inbounds for ieq = 1:neq
-        s = zero(T)
-        for m = lo:hi
-            s += rhs_el[p2e_e[m], p2e_i[m], p2e_j[m], ieq]
+function _jacc_sphere_dss!(ip, elem, a, ptr, offsets)
+    stride = length(offsets)
+    s1 = s2 = s3 = s4 = zero(eltype(a))
+    @inbounds begin
+        for m in ptr[ip]:ptr[ip+1]-1
+            k = offsets[m]
+            s1 += elem[k]
+            s2 += elem[k + stride]
+            s3 += elem[k + 2stride]
+            s4 += elem[k + 3stride]
         end
-        RHS[ip, ieq] = s
+        a[ip,1] = s1
+        a[ip,2] = s2
+        a[ip,3] = s3
+        a[ip,4] = s4
+        # The ODE state has a spare column. Limiter corrections only have four.
+        size(a,2) == 5 && (a[ip,5] = zero(eltype(a)))
     end
     return nothing
 end
@@ -200,11 +206,14 @@ function _sphere_partial_spreads!(k, out, q, qe, dh, mx, my, mz)
     return nothing
 end
 
-function _sphere_partial_sgs!(k, out, q, conn, ngl, data, del, ν, cap, nφ, nm)
+function _sphere_partial_sgs!(k, out, q, conn, ngl, data, del, ν, cap, nφ, nm, local_norms)
     vmax = rmax = vsum = zero(eltype(q))
     ncap = nstab = 0
     @inbounds for e in k:size(out,1):length(ν)
         ds = (; data..., del = view(del, e, :, :, :))
+        if local_norms !== nothing
+            nφ, nm = _sphere_element_norms(q, local_norms.qe, conn, e, ngl, data.φwet, local_norms.multiplier)
+        end
         v, res, vmax1, ratio = _sphere_dsgs_coefficient(ds, e, q, conn, ngl, nφ, nm)
         ncap += (res >= vmax1 && vmax1 > 0)
         nstab += (v > cap[e])
@@ -346,8 +355,9 @@ function _sphere_partial_floor!(k, out, q, delta, correct, mass, owner, rank, φ
     return nothing
 end
 
-function _sphere_partial_project!(k, out, q, crd, wn, corner, φmin, scale, correct, project)
-    radial = wall = zero(eltype(q))
+function _sphere_partial_project!(k, out, q, crd, wn, corner, φmin, scale, correct, project, cap)
+    radial = wall = peak = zero(eltype(q))
+    capped = 0
     @inbounds for i in k:size(out,1):size(q,1)
         if correct
             h = q[i,1]
@@ -358,16 +368,54 @@ function _sphere_partial_project!(k, out, q, crd, wn, corner, φmin, scale, corr
                 q[i,j] *= r
             end
         end
+        if cap !== nothing
+            speed = _sphere_cap_node!(i, q, cap.umax)
+            if speed > cap.umax && cap.owner[i] == cap.rank
+                capped += 1
+                peak = max(peak, speed)
+            end
+        end
         if project
             radial = max(radial, _sphere_project_node!(i, q, crd, 2))
         end
-        mn = q[i,2]*wn[1,i] + q[i,3]*wn[2,i] + q[i,4]*wn[3,i]
-        wall = max(wall, abs(mn))
-        for j in 1:3
-            q[i,j+1] = corner[i] ? zero(mn) : q[i,j+1] - mn*wn[j,i]
+        if wn !== nothing
+            mn = q[i,2]*wn[1,i] + q[i,3]*wn[2,i] + q[i,4]*wn[3,i]
+            wall = max(wall, abs(mn))
+            for j in 1:3
+                q[i,j+1] = corner[i] ? zero(mn) : q[i,j+1] - mn*wn[j,i]
+            end
         end
     end
-    @inbounds out[k,1] = radial
-    @inbounds out[k,2] = wall
+    @inbounds begin
+        out[k,1] = radial
+        out[k,2] = wall
+        if cap !== nothing
+            out[k,3] = capped
+            out[k,4] = peak
+        end
+    end
+    return nothing
+end
+
+# Use the same tensor-product passes and mass weights as _sphere_filter_kernel!.
+function _sphere_filter_ξ!(e, i, j, tmp, u, conn, F, ng)
+    @inbounds for eq in 1:4
+        v = zero(eltype(u))
+        for k in 1:ng
+            v += F[i,k]*u[conn[e,k,j],eq]
+        end
+        tmp[e,i,j,eq] = v
+    end
+    return nothing
+end
+
+function _sphere_filter_η!(e, i, j, elem, tmp, F, ng, ω, Je)
+    @inbounds for eq in 1:4
+        v = zero(eltype(tmp))
+        for k in 1:ng
+            v += F[j,k]*tmp[e,i,k,eq]
+        end
+        elem[e,i,j,eq] = ω[i]*ω[j]*Je[e,i,j]*v
+    end
     return nothing
 end

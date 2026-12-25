@@ -18,6 +18,7 @@ end
 mutable struct JeForestModel{D,Dp,CT,TF}
     md::JeGeom.MeshData{D,Dp,CT,TF}
     forest::JeGeom.P4estForest{D,Dp,CT,TF}
+    column_ids::Union{Nothing,Vector{Int}}  # coarse cell to vertical column
     periodicity::Union{Nothing,JeGeom.Periodicity}
     local_cells::Vector{JeGeom.Cell{D}}
     lmodel::JeLocalModel
@@ -257,6 +258,82 @@ function _je_tree_face_tags(md::JeGeom.MeshData{Dc}, dc::Int,
 end
 
 # ---- coarse tree partition ---------------------------------------------------
+
+function _je_column_ids(m, inputs, comm)
+    get(inputs, :amr_column_partition, false) === true || return nothing
+    JeGeom.cell_type(m) isa JeGeom.Hex8 || return nothing
+
+    # p8est can cut only between consecutive leaves. Each column must be a run of roots.
+    x, y = eachrow(JeGeom.coords(m))[1:2]
+    tol = 1.e-6 * max(maximum(x) - minimum(x), maximum(y) - minimum(y), 1.0)
+    columns = Dict{Tuple{Int,Int},Int}()
+    ids = Vector{Int}(undef, JeGeom.ncell(m))
+    for i in eachindex(ids)
+        c = JeGeom.cell_centroid(m, i)
+        key = (round(Int, c[1] / tol), round(Int, c[2] / tol))
+        ids[i] = get!(columns, key, length(columns) + 1)
+        if i > 1 && ids[i] < ids[i-1]
+            MPI.Comm_rank(comm) == 0 && @warn "Nonconsecutive column roots. Using Morton partitioning." maxlog=1
+            return nothing
+        end
+    end
+    if length(columns) < MPI.Comm_size(comm)
+        MPI.Comm_rank(comm) == 0 && @warn "Too few columns for the MPI ranks. Using Morton partitioning." maxlog=1
+        return nothing
+    end
+    return ids
+end
+
+# Minimize the largest rank load over nonempty, contiguous groups of columns.
+function _colpart_chains(w::Vector{Int}, nranks::Int)
+    lo, hi = maximum(w), sum(w)
+    while lo < hi
+        limit = (lo + hi) ÷ 2
+        groups, load = 1, 0
+        for weight in w
+            if load + weight > limit
+                groups += 1
+                load = 0
+            end
+            load += weight
+        end
+        groups <= nranks ? (hi = limit) : (lo = limit + 1)
+    end
+    ends = Int[]
+    load = 0
+    for i in eachindex(w)
+        load += w[i]
+        if i == length(w) || length(w) - i == nranks - length(ends) - 1 || load + w[i+1] > lo
+            push!(ends, i)
+            load = 0
+        end
+    end
+    return ends
+end
+
+function _je_partition!(F, columns, cells = nothing)
+    nranks = MPI.Comm_size(F.comm)
+    nranks == 1 && return F
+    isnothing(columns) && return JeGeom.partition!(F; allow_coarsening = true)
+
+    # Recount leaves after refinement and balancing, before moving the solution.
+    counts = zeros(Int, last(columns))
+    for cell in (isnothing(cells) ? JeGeom.local_cells(F) : cells)
+        counts[columns[cell.tree]] += 1
+    end
+    MPI.Allreduce!(counts, MPI.SUM, F.comm)
+    ends = _colpart_chains(counts, Int(nranks))
+    offsets = vcat(0, cumsum(counts)[ends])
+    length(ends) == nranks && all(diff(offsets) .> 0) || error("Invalid column partition")
+    offsets == JeGeom.global_first_quadrant(F) && return F
+
+    # P4est.jl 0.4 does not wrap p8est_partition_given. Use JeGeom's linked library.
+    sizes = JeGeom.P4est.p4est_locidx_t.(diff(offsets))
+    GC.@preserve F ccall((:p8est_partition_given, JeGeom.P4est.LibP4est.libp4est),
+                         JeGeom.P4est.p4est_gloidx_t,
+                         (Ptr{Cvoid}, Ptr{JeGeom.P4est.p4est_locidx_t}), F.p4, sizes)
+    return F
+end
 
 # ---- global geometry + local extraction --------------------------------------
 
@@ -586,11 +663,11 @@ function jegeom_forest_initial(inputs, nparts::Integer, rank::Integer; level::In
     (ct isa JeGeom.Quad4 || ct isa JeGeom.Hex8) ||
         error("JeGeom native forest: unsupported cell type $(typeof(ct))")
     per = _je_build_periodicity(md)
-    F = JeGeom.P4estForest(md, ctx; per = per, level = level, scheme = :ncf)
-    if MPI.Comm_size(comm) > 1
-        JeGeom.partition!(F; allow_coarsening = true)
-    end
-    return _je_wrap_forest_model(md, F, Int(rank), inputs, Int(nparts), per)
+    columns = _je_column_ids(m, inputs, comm)
+    order = isnothing(columns) ? :morton : :input
+    F = JeGeom.P4estForest(md, ctx; per = per, level = level, scheme = :ncf, tree_order = order)
+    _je_partition!(F, columns)
+    return _je_wrap_forest_model(md, F, Int(rank), inputs, Int(nparts), per, columns)
 end
 
 function _je_mid_sources(old_local_keys::Vector{Any}, old_set::Set{Any},
@@ -692,7 +769,7 @@ function jegeom_forest_adapt!(model::JeForestModel, adapt_flags, inputs,
     mid_src = _je_mid_sources(old_local_keys, old_set, mid_cells)
     mid_gidx = Int64[base_pre + i - 1 for i = 1:length(mid_cells)]
     if np > 1
-        JeGeom.partition!(F; allow_coarsening = true)
+        _je_partition!(F, model.column_ids, mid_cells)
         gfp_post = JeGeom.global_first_quadrant(F)
     else
         gfp_post = gfp_pre
@@ -1332,7 +1409,8 @@ end
 
 function _je_wrap_forest_model(md, F, rank::Int, inputs,
                                nparts::Int = 1,
-                               per::Union{Nothing,JeGeom.Periodicity} = nothing)
+                               per::Union{Nothing,JeGeom.Periodicity} = nothing,
+                               columns = nothing)
     m = JeGeom.domain(md)
     dc0 = JeGeom.ncell_dims(m)
     dp0 = size(JeGeom.coords(m), 1)
@@ -1343,7 +1421,7 @@ function _je_wrap_forest_model(md, F, rank::Int, inputs,
                           empty_conn, empty_conn, empty_conn, empty_conn,
                           empty_conn, empty_conn, Vector{Vector{Int64}}(),
                           Int64[], tag_names, Vector{Vector{Int32}}())
-    model = JeForestModel(md, F, per, JeGeom.Cell{dc0}[], local0,
+    model = JeForestModel(md, F, columns, per, JeGeom.Cell{dc0}[], local0,
                           JeForestNcf[], tag_names, Int64[], Int64[], Int64[])
     _je_forest_refresh!(model, rank, inputs)
     return model
@@ -1361,8 +1439,11 @@ function jegeom_forest_load(inputs, forest_file::AbstractString,
     per = _je_build_periodicity(md)
     F = JeGeom.load_forest(md, String(forest_file);
                            per = per, scheme = :ncf, comm = comm)
-    if MPI.Comm_size(comm) > 1
-        JeGeom.partition!(F; allow_coarsening = true)
+    columns = _je_column_ids(m, inputs, comm)
+    if !isnothing(columns) && !issorted(F.roots.tree_to_cell)
+        rank == 0 && @warn "Checkpoint root order differs from input. Keeping the saved tree order."
+        columns = nothing
     end
-    return _je_wrap_forest_model(md, F, Int(rank), inputs, Int(nparts), per)
+    _je_partition!(F, columns)
+    return _je_wrap_forest_model(md, F, Int(rank), inputs, Int(nparts), per, columns)
 end

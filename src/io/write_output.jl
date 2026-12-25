@@ -1200,7 +1200,14 @@ function write_hdf5(SD, mesh::St_mesh, q::AbstractArray, qe::AbstractArray, t, t
     # forces the call to resolve against the current (post-@eval) world.
     if rank == 0
         fout_name = string(OUTPUT_DIR, "/t.h5")
-        Base.invokelatest(h5open, fid -> write(fid, "time", t), fout_name, "w")
+        write_time = function (fid)
+            write(fid, "time", t)
+            if get(inputs, :_ci_node_coords, false)
+                dim = mesh.lmanifold ? 3 : mesh.nsd
+                write(fid, "node_coords", Array(mesh.coords[1:dim, 1:mesh.npoin]))
+            end
+        end
+        Base.invokelatest(h5open, write_time, fout_name, "w")
     end
     #Write one HDF5 file per variable
     for ivar = 1:nvar

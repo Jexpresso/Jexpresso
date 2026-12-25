@@ -268,6 +268,8 @@ if parsed_CI_mode == "true" &&
     # writer production runs actually use, with every other CI convention —
     # output next to the case, no timestamp, one write at :tend — unchanged.
     ci_outformat = lowercase(strip(get(ENV, "JEXPRESSO_CI_OUTFORMAT", "hdf5")))
+    # Serial AMR benchmarks compare fields by physical node, independent of numbering.
+    inputs[:_ci_node_coords] = nparts == 1 && get(inputs, :lamr, false)
 
     for (ci_key, ci_value) in (:outformat         => ci_outformat,
                                :output_dir        => "none",

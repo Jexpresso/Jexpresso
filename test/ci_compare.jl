@@ -27,6 +27,7 @@ using Test
 
 include(joinpath(@__DIR__, "ci_cases.jl"))
 using .CICases
+include(joinpath(@__DIR__, "mesh", "ci_node_order.jl"))
 
 export run_ci_case, run_in_ci_mode, compare_case, compare_cases,
        vtk_smoke_case
@@ -56,7 +57,7 @@ else). Floating-point arrays are compared with
 offending field.
 """
 function compare_h5_files(ref_path::AbstractString, gen_path::AbstractString;
-                          atol::Real = 1e-5, rtol::Real = 0.0)
+                          atol::Real = 1e-5, rtol::Real = 0.0, order = nothing)
     ref_data = read_h5(ref_path)
     gen_data = read_h5(gen_path)
 
@@ -68,6 +69,11 @@ function compare_h5_files(ref_path::AbstractString, gen_path::AbstractString;
             continue
         end
         vref, vgen = ref_data[key], gen_data[key]
+        if !isnothing(order) && key in ("q", "qe", "node_coords")
+            size(vgen, ndims(vgen)) == length(order) ||
+                error("Node count mismatch in $gen_path ($key)")
+            vgen = selectdim(vgen, ndims(vgen), order)
+        end
 
         if vref isa AbstractArray{<:AbstractFloat} && vgen isa AbstractArray{<:AbstractFloat}
             if size(vref) != size(vgen)
@@ -278,6 +284,7 @@ function compare_case(c::CICase; root::AbstractString = CICases.project_root(),
             @test false
         else
             gen_by_name = Dict(basename(f) => f for f in gen_files)
+            order = comparison_order(c, reference, generated)
             for ref_file in ref_files
                 name = basename(ref_file)
                 @testset "$name" begin
@@ -285,7 +292,7 @@ function compare_case(c::CICase; root::AbstractString = CICases.project_root(),
                         @error "$(case_name(c)): $name is missing from the run output"
                         @test false
                     else
-                        @test compare_h5_files(ref_file, gen_by_name[name];
+                        @test compare_h5_files(ref_file, gen_by_name[name]; order,
                                                atol = c.atol,
                                                rtol = case_rtol(c, name))
                     end

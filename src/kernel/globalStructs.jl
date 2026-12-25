@@ -1,4 +1,20 @@
 #-------------------------------------------------------------------------------------------
+# ARRAY SHAPES ARE FIELDS, NOT TYPE PARAMETERS
+#
+# The structs below, and St_metrics, St_extra_mesh, St_visc, … elsewhere, are allocated by
+# their allocate_* functions from shapes that depend on the mesh: npoin, nelem, the number
+# of boundary faces. Those shapes are each struct's first fields, and the @kwdef defaults
+# of the arrays after them read them.
+#
+# They used to be type parameters. Nothing but those defaults ever read them, yet they
+# made every mesh size a different type. Each MPI rank's partition, each rank count and
+# each mesh therefore compiled everything that touches these structs (the RHS, the
+# integrator) again, and never reused code from an earlier run or from the package image.
+# The field types still come from the array-type parameters (Arr1, …), so the code that
+# is compiled is the same as before.
+#-------------------------------------------------------------------------------------------
+
+#-------------------------------------------------------------------------------------------
 # Solution variables
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_uODE{T <: AbstractFloat, backend, Arr1, Arr2, Arr3, Arr4}
@@ -124,7 +140,9 @@ function allocate_fluxes(SD, npoin, ngl, T, backend; neqs=1)
         dims2 = (Int64(ngl), Int64(ngl), Int64(neqs+2)) 
     elseif SD == NSD_3D()
         dims1 = (Int64(ngl), Int64(ngl), Int64(ngl), Int64(neqs))
-        dims2 = (Int64(ngl), Int64(ngl), Int64(ngl), Int64(neqs+1)) 
+        # neqs+1: pressure / the DynSGS-MHD reference weight; neqs+2: the thermal part of
+        # the energy primitive of a split-energy DynSGS-MHD case (as 2D)
+        dims2 = (Int64(ngl), Int64(ngl), Int64(ngl), Int64(neqs+2)) 
     end
     
     Arr1 = typeof(KernelAbstractions.zeros(backend,  T, dims1))
@@ -133,6 +151,45 @@ function allocate_fluxes(SD, npoin, ngl, T, backend; neqs=1)
 
     return fluxes
 end
+#-------------------------------------------------------------------------------------------
+# Source fields and their derivatives (:lsource_derivatives => true)
+#
+# Element-local scratch, like F, G, H, S above: one element's worth, overwritten
+# element by element and allocated once here.
+#
+#   f      the user's fields at the element's LGL nodes (user_source_fields!)
+#   dfdx…  their physical-space derivatives at the same nodes
+#
+# nfields = 0 (the feature is off) still allocates one slot so that no array is
+# empty on any backend; the RHS never reads it.
+#-------------------------------------------------------------------------------------------
+Base.@kwdef mutable struct St_source_fields{T <: AbstractFloat, backend, Arr1}
+
+    # array shapes (fields, not type parameters: see the top of src/kernel/globalStructs.jl)
+    dims1
+
+    f::Arr1    = KernelAbstractions.zeros(backend,  T, dims1)
+    dfdx::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
+    dfdy::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
+    dfdz::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
+end
+function allocate_source_fields(SD, ngl, T, backend; nfields=0)
+
+    nf = max(Int64(nfields), 1)
+    if SD == NSD_1D()
+        dims1 = (Int64(ngl), nf)
+    elseif SD == NSD_2D()
+        dims1 = (Int64(ngl), Int64(ngl), nf)
+    elseif SD == NSD_3D()
+        dims1 = (Int64(ngl), Int64(ngl), Int64(ngl), nf)
+    end
+
+    Arr1 = typeof(KernelAbstractions.zeros(backend,  T, dims1))
+    source_fields = St_source_fields{T, backend, Arr1}(; dims1)
+
+    return source_fields
+end
+
 #-------------------------------------------------------------------------------------------
 # Boundary Fluxes
 #-------------------------------------------------------------------------------------------

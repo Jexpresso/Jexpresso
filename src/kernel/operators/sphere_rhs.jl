@@ -69,7 +69,7 @@ export sphere_relative_vorticity!
 #---------------------------------------------------------------------------------
 # Scratch space, allocated once and reused every stage of every step.
 #---------------------------------------------------------------------------------
-mutable struct St_sphere_params{TFloat, TDSS, TDSS1}
+mutable struct St_sphere_params{TFloat, TDSS, TDSS1, TNC}
     neqs ::Int
     F    ::Array{TFloat, 3}    # ngl × ngl × neqs
     G    ::Array{TFloat, 3}
@@ -83,6 +83,19 @@ mutable struct St_sphere_params{TFloat, TDSS, TDSS1}
     lvisc   ::Bool             # any μ[ieq] > 0
     gξ   ::Array{TFloat, 3}    # ngl × ngl × neqs  ν ∇ₛq · a¹  at the LGL nodes
     gη   ::Array{TFloat, 3}    # ngl × ngl × neqs  ν ∇ₛq · a²
+
+    #
+    # SOURCES THAT CONTAIN DERIVATIVES (:lsource_derivatives => true). One
+    # element's worth of the case's fields (user_source_fields!) and of their
+    # surface gradient ∇ₛf, Cartesian components, at the LGL nodes. Overwritten
+    # element by element; see build_gradient_el! in operators.jl.
+    #
+    Sf    ::Array{TFloat, 3}   # ngl × ngl × nsf
+    dSfdx ::Array{TFloat, 3}
+    dSfdy ::Array{TFloat, 3}
+    dSfdz ::Array{TFloat, 3}
+    nsf     ::Int              # number of fields (:nsource_fields)
+    lsrcder ::Bool
 
     #
     # PARALLEL DIRECT STIFFNESS SUMMATION. `nothing` on one rank; on more, the
@@ -106,11 +119,12 @@ mutable struct St_sphere_params{TFloat, TDSS, TDSS1}
     # either way.
     dss  ::TDSS
     dss1 ::TDSS1
+    nc   ::TNC
 end
 
 
 function build_sphere_params(mesh::St_mesh, metrics::St_sphere_metrics, inputs;
-                             neqs = 4, TF = TFloat)
+                             neqs = 4, TF = TFloat, nc = nothing)
 
     ngl = Int(mesh.ngl)
 
@@ -120,6 +134,14 @@ function build_sphere_params(mesh::St_mesh, metrics::St_sphere_metrics, inputs;
 
     μ     = build_sphere_viscosity(inputs, neqs, TF)
     lvisc = any(>(zero(TF)), μ)
+
+    # Sources that contain derivatives. One slot is kept when the feature is
+    # off so that no array is empty; the kernel never reads it.
+    lsrcder = get(inputs, :lsource_derivatives, false) == true
+    nsf     = lsrcder ? Int(get(inputs, :nsource_fields, 0)) : 0
+    lsrcder && nsf < 1 &&
+        error(" # ERROR sphere_rhs.jl: :lsource_derivatives => true needs :nsource_fields >= 1, the number of fields user_source_fields! defines.")
+    nsfa    = max(nsf, 1)
 
     # setup_assembler is COLLECTIVE (Alltoall + Barrier), so it is called on
     # every rank or on none — never inside a branch that only some ranks take.
@@ -145,7 +167,12 @@ function build_sphere_params(mesh::St_mesh, metrics::St_sphere_metrics, inputs;
                             lvisc,
                             zeros(TF, ngl, ngl, neqs),
                             zeros(TF, ngl, ngl, neqs),
-                            dss, dss1)
+                            zeros(TF, ngl, ngl, nsfa),
+                            zeros(TF, ngl, ngl, nsfa),
+                            zeros(TF, ngl, ngl, nsfa),
+                            zeros(TF, ngl, ngl, nsfa),
+                            nsf, lsrcder,
+                            dss, dss1, nc)
 end
 
 
@@ -158,7 +185,7 @@ end
 # by M, i.e. exactly what the serial code had.
 #
 @inline function _sphere_dss_scale!(a::AbstractMatrix{TF}, Minv::AbstractVector{TF},
-                                    npoin::Int, m::Int, dss) where {TF}
+                                    npoin::Int, m::Int, dss, nc=nothing) where {TF}
     #
     # THE VIEW IS NOT COSMETIC. assemble_mpi! takes the number of columns to
     # exchange from `size(a, 2)` — from the ARRAY, not from the cache — while the
@@ -174,9 +201,17 @@ end
     # and write only 1:neqs.
     #
     dss === nothing || assemble_mpi!(view(a, :, 1:m), dss)
+    if nc !== nothing
+        _sphere_collect!(nc, a, m)
+        _sphere_fold!(nc, m)
+        for j in 1:m, k in eachindex(nc.inverse)
+            nc.values[k,j] *= nc.inverse[k]
+        end
+    end
     @inbounds for j = 1:m, ip = 1:npoin
         a[ip,j] *= Minv[ip]
     end
+    nc === nothing || _sphere_scatter!(a, nc, m)
     return a
 end
 
@@ -199,6 +234,13 @@ end
 #                               shell's height gradients for no physical reason.
 #                               Hence the default, which is deliberately NOT
 #                               "all equations".
+#
+# With :visc_model => DSGS_SW() the same entries are dimensionless MULTIPLIERS
+# of the element coefficient ν_e of the shell DynSGS (sphere_dsgs.jl): the
+# viscous term then takes μ[ieq]·ν_e. A case that diffuses the outcrops of a
+# thin layer can list the continuity equation too (:ivisc_equations =>
+# [1,2,3,4]): mass diffused with the momentum refills a film node, on a time
+# scale Δx²/ν, which its neighbours' pressure otherwise keeps accelerating.
 #---------------------------------------------------------------------------------
 function build_sphere_viscosity(inputs, neqs::Int, TF = TFloat)
 
@@ -224,11 +266,15 @@ end
 
 
 #---------------------------------------------------------------------------------
-# sphere_rhs!(RHS, q, qe, mesh, metrics, sp, SVT)
+# sphere_rhs!(RHS, q, qe, mesh, metrics, sp, SVT[, ds])
 #
 # RHS  npoin × neqs, overwritten with ∂q/∂t.
 # q    npoin × (neqs+1) conservative state (only the first neqs columns are read)
 # qe   npoin × (neqs+1) reference state handed to the user callbacks
+# ds   the shell DynSGS (sphere_dsgs.jl), or `nothing` (the default): the
+#      viscous term then takes sp.μ[ieq] itself, as it always did. With a
+#      St_sphere_dsgs it takes sp.μ[ieq]·ν_e, and on the first call of a step
+#      (ds.due) the kernel also sets ν_e from each element's own residual.
 #---------------------------------------------------------------------------------
 #
 # TYPED FUNCTION BARRIER — the same pattern as _viscous_rhs_el_2d! in
@@ -248,7 +294,8 @@ function sphere_rhs!(RHS, q, qe,
                      mesh::St_mesh,
                      metrics::St_sphere_metrics,
                      sp::St_sphere_params,
-                     SVT)
+                     SVT,
+                     ds = nothing)
 
     _sphere_rhs_kernel!(RHS, q, qe,
                         mesh.connijk, mesh.coords,
@@ -259,10 +306,12 @@ function sphere_rhs!(RHS, q, qe,
                         metrics.dηdx, metrics.dηdy, metrics.dηdz,
                         metrics.dψ, metrics.ω,
                         sp.F, sp.G, sp.H, sp.S, Int(sp.neqs), SVT,
-                        sp.lvisc, sp.μ, sp.gξ, sp.gη)
+                        sp.lvisc, sp.μ, sp.gξ, sp.gη,
+                        sp.Sf, sp.dSfdx, sp.dSfdy, sp.dSfdz, sp.nsf, sp.lsrcder,
+                        ds)
 
     # cross-rank DSS (a no-op on one rank), then M⁻¹
-    _sphere_dss_scale!(RHS, metrics.Minv, Int(mesh.npoin), Int(sp.neqs), sp.dss)
+    _sphere_dss_scale!(RHS, metrics.Minv, Int(mesh.npoin), Int(sp.neqs), sp.dss, sp.nc)
 
     return RHS
 end
@@ -276,11 +325,34 @@ function _sphere_rhs_kernel!(RHS::AbstractMatrix{TF}, q, qe,
                              dηdx, dηdy, dηdz,
                              dψ, ω,
                              F, G, H, S, neqs::Int, SVT,
-                             lvisc::Bool, μ::AbstractVector{TF}, gξ, gη) where {TF}
+                             lvisc::Bool, μ::AbstractVector{TF}, gξ, gη,
+                             Sf, dSfdx, dSfdy, dSfdz, nsf::Int, lsrcder::Bool,
+                             ds = nothing) where {TF}
 
     fill!(RHS, zero(TF))
 
+    # Shell DynSGS (sphere_dsgs.jl): on the first call of a step every element
+    # keeps its own ∇ₛ·F − S and sets its ν_e before its viscous term.
+    due = ds !== nothing && ds.due
+
     @inbounds for iel = 1:nelem
+
+        #--- sources that contain derivatives (:lsource_derivatives): the
+        #    case's fields at the element's nodes, then their surface gradient
+        if lsrcder
+            for j = 1:ngl, i = 1:ngl
+                ip = connijk[iel,i,j]
+                user_source_fields!(@view(Sf[i,j,:]), @view(q[ip,:]), @view(qe[ip,:]),
+                                    CL(), SVT;
+                                    neqs = neqs,
+                                    x = crd[1, ip], y = crd[2, ip], z = crd[3, ip],
+                                    ip = ip)
+            end
+            build_gradient_el!(dSfdx, dSfdy, dSfdz, Sf, dψ,
+                                            dξdx, dξdy, dξdz,
+                                            dηdx, dηdy, dηdz,
+                                            iel, ngl, nsf)
+        end
 
         #--- fluxes and sources at the element's LGL nodes
         for j = 1:ngl, i = 1:ngl
@@ -290,10 +362,19 @@ function _sphere_rhs_kernel!(RHS::AbstractMatrix{TF}, q, qe,
                        SD, @view(q[ip,:]), @view(qe[ip,:]),
                        mesh, CL(), SVT; neqs = neqs, ip = ip)
 
-            user_source!(@view(S[i,j,:]), @view(q[ip,:]), @view(qe[ip,:]),
-                         npoin, CL(), SVT;
-                         neqs = neqs,
-                         x = crd[1, ip], y = crd[2, ip], z = crd[3, ip])
+            if lsrcder
+                user_source!(@view(S[i,j,:]), @view(q[ip,:]), @view(qe[ip,:]),
+                             @view(Sf[i,j,:]),
+                             @view(dSfdx[i,j,:]), @view(dSfdy[i,j,:]), @view(dSfdz[i,j,:]),
+                             npoin, CL(), SVT;
+                             neqs = neqs,
+                             x = crd[1, ip], y = crd[2, ip], z = crd[3, ip])
+            else
+                user_source!(@view(S[i,j,:]), @view(q[ip,:]), @view(qe[ip,:]),
+                             npoin, CL(), SVT;
+                             neqs = neqs,
+                             x = crd[1, ip], y = crd[2, ip], z = crd[3, ip])
+            end
         end
 
         #--- surface divergence + direct stiffness summation
@@ -320,15 +401,21 @@ function _sphere_rhs_kernel!(RHS::AbstractMatrix{TF}, q, qe,
                     dGdy = dGdξ*dξdy[iel,i,j] + dGdη*dηdy[iel,i,j]
                     dHdz = dHdξ*dξdz[iel,i,j] + dHdη*dηdz[iel,i,j]
 
-                    RHS[connijk[iel,i,j], ieq] -= ωJac*((dFdx + dGdy + dHdz) - S[i,j,ieq])
+                    divS = (dFdx + dGdy + dHdz) - S[i,j,ieq]
+                    due && (ds.del[i,j,ieq] = divS)
+                    RHS[connijk[iel,i,j], ieq] -= ωJac*divS
                 end
             end
         end
 
+        #--- the element's DynSGS coefficient, once per step
+        due && _sphere_dsgs_element!(ds, iel, q, qe, connijk, ngl)
+
         #--- artificial diffusion, δν∇ₛ²q, in weak form
         lvisc && _sphere_visc_el!(RHS, q, connijk, iel, ngl,
                                   Je, dξdx, dξdy, dξdz, dηdx, dηdy, dηdz,
-                                  dψ, ω, μ, gξ, gη, neqs)
+                                  dψ, ω, μ, gξ, gη, neqs,
+                                  ds === nothing ? one(TF) : ds.ν[iel])
     end
 
     #
@@ -401,11 +488,15 @@ end
 #---------------------------------------------------------------------------------
 function _sphere_visc_el!(RHS::AbstractMatrix{TF}, q, connijk, iel::Int, ngl::Int,
                           Je, dξdx, dξdy, dξdz, dηdx, dηdy, dηdz,
-                          dψ, ω, μ::AbstractVector{TF}, gξ, gη, neqs::Int) where {TF}
+                          dψ, ω, μ::AbstractVector{TF}, gξ, gη, neqs::Int,
+                          scale = one(TF)) where {TF}
 
     @inbounds for ieq = 1:neqs
 
-        ν = μ[ieq]
+        # scale is the element's DynSGS ν_e (sphere_dsgs.jl), and μ then the
+        # per-equation multipliers; 1 on the constant-ν path, where μ·1 is μ
+        # to the bit
+        ν = μ[ieq]*TF(scale)
         ν > zero(TF) || continue
 
         #--- ν ∇ₛq at every node of the element, in the contravariant basis
@@ -520,7 +611,7 @@ function sphere_filter!(q, mesh::St_mesh, metrics::St_sphere_metrics, sp::St_sph
     # cross-rank DSS (a no-op on one rank), then M⁻¹ — the mass-weighted average
     # that makes the filtered field continuous has to see the WHOLE stencil of a
     # node, and on a partition boundary half of it lives on another rank.
-    _sphere_dss_scale!(sp.acc, metrics.Minv, npoin, neqs, sp.dss)
+    _sphere_dss_scale!(sp.acc, metrics.Minv, npoin, neqs, sp.dss, sp.nc)
 
     @inbounds for ieq = 1:neqs, ip = 1:npoin
         q[ip,ieq] = sp.acc[ip,ieq]
@@ -604,7 +695,7 @@ function sphere_relative_vorticity!(ζ, q, mesh::St_mesh,
 
     # One column, hence sp.dss1 rather than sp.dss: the assembler cache is sized
     # by the column count of the array it exchanges.
-    _sphere_dss_scale!(view(sp.acc, :, 1:1), metrics.Minv, npoin, 1, sp.dss1)
+    _sphere_dss_scale!(view(sp.acc, :, 1:1), metrics.Minv, npoin, 1, sp.dss1, sp.nc)
 
     @inbounds for ip = 1:npoin
         ζ[ip] = sp.acc[ip,1]

@@ -681,7 +681,7 @@ function imex_precond_apply!(pc::AlgVertPrecond, V, params, gdt)
                                 mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
                                 params.q_el, params.q_el_pro, params.q_ghost_c,
                                 mesh.IPc_list, mesh.IPp_list, mesh.IPp_list_cg,
-                                mesh.gip2ip, mesh.cgip_local, ngl-1, params.interp)
+                                mesh.gip2ip, mesh.cgip_local, ngl-1, params.interp, mesh.ip_dup_next)
         end
         V .+= Rin
     end
@@ -1322,7 +1322,7 @@ function imex_precond_apply!(pc::AlgSchurPrecond, V, params, gdt)
                             mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
                             params.q_el, params.q_el_pro, params.q_ghost_c,
                             mesh.IPc_list, mesh.IPp_list, mesh.IPp_list_cg,
-                            mesh.gip2ip, mesh.cgip_local, ngl-1, params.interp)
+                            mesh.gip2ip, mesh.cgip_local, ngl-1, params.interp, mesh.ip_dup_next)
         end
         @inbounds for ip = 1:npoin
             V[ip, 1] = (V[ip, 1] + Rin[ip]) / D[ip]

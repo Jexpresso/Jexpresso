@@ -2047,7 +2047,7 @@ function imex_jacobian_check(params, op::HEVIOperator)
             DSS_nc_scatter_rhs!(@view(SQ[:, q]), params.SD, params.QT, m.non_conforming_facets,
                                 m.non_conforming_facets_children_ghost, params.cache_ghost_c,
                                 params.q_el, params.q_el_pro, params.q_ghost_c,
-                                m.IPc_list, m.IPp_list, m.IPp_list_cg, m.gip2ip, m.cgip_local, ngl-1, params.interp)
+                                m.IPc_list, m.IPp_list, m.IPp_list_cg, m.gip2ip, m.cgip_local, ngl-1, params.interp, m.ip_dup_next)
         end
         for (q, lab) in ((1, "rho_e"), (5, "E_e"), (2, "sin*s"), (3, "sin(x)"), (4, "x"))
             sc = maximum(abs, @view Q[:, q])

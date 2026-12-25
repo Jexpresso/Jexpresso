@@ -1,5 +1,4 @@
 using WriteVTK
-using P4est_wrapper
 
 include("./plotting/jeplots.jl")
 
@@ -52,7 +51,7 @@ end
 #------------------------------------------------------------------
 function call_user_uout(uout, u, qe, mp, ET, npoin, nvar, noutvar; μ_dsgs_pnode=nothing)
 
-    if function_exists(@__MODULE__, :user_uout!)
+    if case_defines_user_uout()
         # JEXPRESSO_DEV_STORAGE=1: the microphysics fields live on the device and
         # user_uout! reads them per point on the host, so hand it a host view
         # (one D2H per field, output time only).  No-op for host allocation.
@@ -76,6 +75,22 @@ function function_exists(module_name::Module, function_name::Symbol)
     return isdefined(module_name, function_name) &&
            isa(getfield(module_name, function_name), Function) &&
            !isempty(methods(getfield(module_name, function_name)))
+end
+# A plain function_exists(:user_uout!) is not enough in a REPL session:
+# run_case never deletes the previous case's hook methods (see run.jl), so a
+# user_uout! left behind by e.g. CompEuler/theta would still be found — and
+# called — when a later case (e.g. AdvDiff/advection2d_dg) defines none,
+# writing past the end of its narrower uout row. Only use user_uout! if one of
+# its methods was defined by a file of the case currently loaded.
+function case_defines_user_uout()
+    function_exists(@__MODULE__, :user_uout!) || return false
+    case_dir = _LOADED_CASE_DIR[]
+    isempty(case_dir) && return true   # no case bookkeeping: keep old behavior
+    case_dir = joinpath(normpath(case_dir), "")   # trailing separator
+    for m in methods(getfield(@__MODULE__, :user_uout!))
+        startswith(normpath(string(m.file)), case_dir) && return true
+    end
+    return false
 end
 #------------------------------------------------------------------
 # END Callback for missing user_uout!()
@@ -242,14 +257,15 @@ function write_output(SD::NSD_2D, sol, uaux, t, iout,  mesh::St_mesh, mp,
         # DSGS runs render the per-equation eddy viscosity as extra panels
         # of the same output time (the per-node broadcast is μ_dsgs_pnode).
         μ_nodes = (μ_dsgs_pnode !== nothing && inputs[:backend] == CPU()) ? μ_dsgs_pnode : nothing
-        _dump_mu_nodes(OUTPUT_DIR, mesh, μ_nodes, iout)
-        _dump_rsplit(OUTPUT_DIR, mesh, iout)
         plot_triangulation(SD, mesh, qplot, title, OUTPUT_DIR, inputs;
                            iout=iout, nvar=nplot, varnames=plotnames,
                            μ_nodes=μ_nodes, μ_names=varnames, Minv=Minv, t=t)
     end
 
-    println_rank(string(" # writing ", OUTPUT_DIR, "/<var>-it", iout, ".png at t=", t, " s... DONE"); msg_rank = rank)
+    if rank == 0
+        @printf(" # writing %s/<var>-it%d.png at t=%.6g s (%.2f %s)... DONE\n", OUTPUT_DIR, iout, t, time_unit(t)...)
+        flush(stdout)
+    end
 end
 
 
@@ -322,7 +338,10 @@ function write_output(SD, sol, uaux, t, iout,  mesh::St_mesh, mp,
         write_vtk(SD, mesh, u, mp, t, title, OUTPUT_DIR, inputs, varnames; iout=iout, nvar=nvar, qexact=u_exact, case=case)
     end
 
-    println_rank(string(" # writing ", OUTPUT_DIR, "/iter_", iout, ".pvtu at t=", t, " s... DONE"); msg_rank = rank )
+    if rank == 0
+        @printf(" # writing %s/iter_%d.pvtu at t=%.6g s (%.2f %s)... DONE\n", OUTPUT_DIR, iout, t, time_unit(t)...)
+        flush(stdout)
+    end
 
 end
 
@@ -360,72 +379,41 @@ function write_output(SD, sol, uaux, t, iout,  mesh::St_mesh, mp,
                      iout=iout, nvar=nvar, qexact=u_exact, case=case)
     end
 
-    println_rank(string(" # writing ", OUTPUT_DIR, "/iter_", iout, ".pvtu at t=", t, " s... DONE"); msg_rank = rank )
+    if rank == 0
+        @printf(" # writing %s/iter_%d.pvtu at t=%.6g s (%.2f %s)... DONE\n", OUTPUT_DIR, iout, t, time_unit(t)...)
+        flush(stdout)
+    end
 
 end
 
 #------------
 # VTK writer
 #------------
-#
-# JEXPRESSO_DSGS_DUMP=1 writes the nodal DynSGS viscosity as plain numbers
-# beside the figures: x y mu_1 ... mu_neqs, one line per node, one file per
-# rank and output. A RENDERED field cannot separate an artefact of the data
-# from an artefact of the renderer (a raster that samples fewer pixels than
-# there are nodes, a ParaView interpolation of a per-element constant), and
-# a pattern that a picture suggests has to be measured in the numbers before
-# it is chased in the kernel.
-#
-# The companion of the nu dump: WHERE the residual that set nu came from.
-# One line per element — its centroid, the normalized ratio, and the two
-# halves of R at the node where that ratio peaked: the time difference and
-# this element's own weak RHS per unit mass.
-function _dump_rsplit(OUTPUT_DIR, mesh, iout)
-    (_DSGS_RSPLIT[] && length(_DSGS_RR) == mesh.nelem) || return nothing
-    try
-        mkpath(OUTPUT_DIR)
-        f = string(OUTPUT_DIR, "/rsplit-it", iout, "-rank",
-                   MPI.Comm_rank(get_mpi_comm()), ".txt")
-        ngl = mesh.ngl
-        open(f, "w") do io
-            println(io, "# xc yc ratio time_term space_term")
-            for ie = 1:mesh.nelem
-                xc = 0.0; yc = 0.0
-                for j = 1:ngl, i = 1:ngl
-                    ip = mesh.connijk[ie,i,j,1]
-                    xc += mesh.coords[1,ip]; yc += mesh.coords[2,ip]
-                end
-                xc /= ngl*ngl; yc /= ngl*ngl
-                println(io, xc, " ", yc, " ", _DSGS_RR[ie], " ", _DSGS_RT[ie], " ", _DSGS_RS[ie])
-            end
-        end
-        @info " wrote $f"
-    catch err
-        @warn "could not dump the DynSGS residual split" exception=err
-    end
-    return nothing
-end
 
-function _dump_mu_nodes(OUTPUT_DIR, mesh, μ_nodes, iout)
-    (μ_nodes !== nothing && get(ENV, "JEXPRESSO_DSGS_DUMP", "") == "1") || return nothing
-    try
-        mkpath(OUTPUT_DIR)
-        f = string(OUTPUT_DIR, "/mu_nodes-it", iout, "-rank",
-                   MPI.Comm_rank(get_mpi_comm()), ".txt")
-        npoin = min(mesh.npoin, size(μ_nodes, 1))
-        open(f, "w") do io
-            println(io, "# x y ", join(string.("mu_", 1:size(μ_nodes, 2)), " "))
-            for ip = 1:npoin
-                print(io, mesh.coords[1,ip], " ", mesh.coords[2,ip])
-                for ieq = 1:size(μ_nodes, 2); print(io, " ", μ_nodes[ip, ieq]); end
-                println(io)
-            end
+# DynSGS output fields: slots share one field only if their coefficients are equal on every rank and at every
+# output so far, so all pieces of a frame and all frames of a run carry the same names. Deciding per rank and
+# per frame wrote mu_dsgs on ranks where ν was still zero and mu_dsgs_<slots> elsewhere (and at later frames).
+const _MU_SPLIT = Ref{Tuple{String,BitMatrix}}(("", falses(0, 0)))
+function _dsgs_mu_groups(μ::AbstractMatrix, npoin::Integer, run_id::AbstractString)
+    nμ = size(μ, 2)
+    d  = zeros(Int, nμ*nμ)
+    @inbounds for j = 1:nμ, i = 1:j-1
+        if view(μ, 1:npoin, i) != view(μ, 1:npoin, j)
+            d[i + (j-1)*nμ] = 1
+            d[j + (i-1)*nμ] = 1
         end
-        @info " wrote $f"
-    catch err
-        @warn "could not dump the nodal DynSGS viscosity" exception=err
     end
-    return nothing
+    MPI.Allreduce!(d, MPI.MAX, get_mpi_comm())
+    split = reshape(d .> 0, nμ, nμ)
+    rid, prev = _MU_SPLIT[]
+    (rid == run_id && size(prev) == size(split)) && (split .|= prev)
+    _MU_SPLIT[] = (String(run_id), split)
+    groups = Vector{Int}[]
+    for i = 1:nμ
+        any(g -> !split[g[1], i], groups) && continue
+        push!(groups, [j for j = i:nμ if !split[i, j]])
+    end
+    return groups
 end
 
 function write_vtk(SD::NSD_2D, mesh::St_mesh, q::Array, qaux::Array, mp,
@@ -499,7 +487,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
     # Write solution to vtk:
     #
     fout_name = string(OUTPUT_DIR, "/iter_", iout)
-    vtkfile = map(mesh.parts) do part
+    vtkfile = let part = _je_part(mesh.parts)
         vtkf = pvtk_grid(fout_name,
                          mesh.coords[1, 1:mesh.npoin],
                          mesh.coords[2, 1:mesh.npoin],
@@ -515,6 +503,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
         # name ParaView looks for; tools/plot_orszag_tang.jl reads it back to
         # match a snapshot to a requested time.
         vtkf["TimeValue", VTKFieldData()] = t
+        write_shallow_water_vtk_restart_data!(vtkf, q, qexact, mesh, inputs)
 
         for ivar = 1:noutvar
             idx = (ivar - 1)*npoin
@@ -547,21 +536,12 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
         # flux-emergence cases) gives every slot the same kinematic μ, so
         # when all columns are identical one field, mu_dsgs, is written
         # instead of nine copies of it.
-        _dump_mu_nodes(OUTPUT_DIR, mesh, μ_dsgs_pnode, iout)
-        _dump_rsplit(OUTPUT_DIR, mesh, iout)
         if μ_dsgs_pnode !== nothing && size(μ_dsgs_pnode, 1) == npoin
-            nμ = size(μ_dsgs_pnode, 2)
-            # one field per DISTINCT coefficient: a slot identical to an
-            # earlier one is not written again (its name lists the slots)
-            written = Int[]
-            for ieq = 1:nμ
-                dup = any(j -> view(μ_dsgs_pnode, 1:npoin, ieq) == view(μ_dsgs_pnode, 1:npoin, j), written)
-                dup && continue
-                push!(written, ieq)
-            end
-            for ieq in written
-                slots = [j for j = ieq:nμ if view(μ_dsgs_pnode, 1:npoin, j) == view(μ_dsgs_pnode, 1:npoin, ieq)]
-                mu_name = (length(written) == 1) ? "mu_dsgs" :
+            # one field per DISTINCT coefficient (its name lists the slots), decided on all ranks and kept for the run
+            groups = _dsgs_mu_groups(μ_dsgs_pnode, npoin, OUTPUT_DIR)
+            for slots in groups
+                ieq = slots[1]
+                mu_name = (length(groups) == 1) ? "mu_dsgs" :
                     string("mu_dsgs_", join([(j <= length(varnames)) ? string(varnames[j]) : string(j) for j in slots], "_"))
                 vtkf[mu_name, VTKPointData()] = @view(μ_dsgs_pnode[1:npoin, ieq])
                 # log₁₀ of the coefficient floored at :plot_dsgs_floor, the
@@ -606,7 +586,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
         vtkf
     end
 
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
 
 end
 
@@ -677,7 +657,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_HEXAHEDRON, Int64[ip1, ip2, ip3, ip4, ip
     # Write solution:
     #
     fout_name = string(OUTPUT_DIR, "/iter_", iout)
-    vtkfile = map(mesh.parts) do part
+    vtkfile = let part = _je_part(mesh.parts)
         vtkf = pvtk_grid(fout_name,
                          mesh.coords[1, 1:mesh.npoin],
                          mesh.coords[2, 1:mesh.npoin],
@@ -723,21 +703,12 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_HEXAHEDRON, Int64[ip1, ip2, ip3, ip4, ip
         # flux-emergence cases) gives every slot the same kinematic μ, so
         # when all columns are identical one field, mu_dsgs, is written
         # instead of nine copies of it.
-        _dump_mu_nodes(OUTPUT_DIR, mesh, μ_dsgs_pnode, iout)
-        _dump_rsplit(OUTPUT_DIR, mesh, iout)
         if μ_dsgs_pnode !== nothing && size(μ_dsgs_pnode, 1) == npoin
-            nμ = size(μ_dsgs_pnode, 2)
-            # one field per DISTINCT coefficient: a slot identical to an
-            # earlier one is not written again (its name lists the slots)
-            written = Int[]
-            for ieq = 1:nμ
-                dup = any(j -> view(μ_dsgs_pnode, 1:npoin, ieq) == view(μ_dsgs_pnode, 1:npoin, j), written)
-                dup && continue
-                push!(written, ieq)
-            end
-            for ieq in written
-                slots = [j for j = ieq:nμ if view(μ_dsgs_pnode, 1:npoin, j) == view(μ_dsgs_pnode, 1:npoin, ieq)]
-                mu_name = (length(written) == 1) ? "mu_dsgs" :
+            # one field per DISTINCT coefficient (its name lists the slots), decided on all ranks and kept for the run
+            groups = _dsgs_mu_groups(μ_dsgs_pnode, npoin, OUTPUT_DIR)
+            for slots in groups
+                ieq = slots[1]
+                mu_name = (length(groups) == 1) ? "mu_dsgs" :
                     string("mu_dsgs_", join([(j <= length(varnames)) ? string(varnames[j]) : string(j) for j in slots], "_"))
                 vtkf[mu_name, VTKPointData()] = @view(μ_dsgs_pnode[1:npoin, ieq])
                 # log₁₀ of the coefficient floored at :plot_dsgs_floor, the
@@ -752,7 +723,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_HEXAHEDRON, Int64[ip1, ip2, ip3, ip4, ip
         vtkf
     end
     
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
     
 end
 
@@ -812,7 +783,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
     # "grid_ho.vtu.pvtu".
     fout_name = string(OUTPUT_DIR, "/", file_name)
 
-    vtkfile = map(parts) do part
+    vtkfile = let part = _je_part(parts)
         vtkf = pvtk_grid(fout_name, view(mesh.coords,1,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin)*TFloat(0.0), cells, compress=false;
                         part=part, nparts=nparts, ismain=(part==1))
         vtkf["part", VTKCellData()] = ones(isel -1) * part
@@ -820,7 +791,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
     end
 
     
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
 end
 
 
@@ -874,13 +845,13 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_HEXAHEDRON, Int64[ip1, ip2, ip3, ip4, ip
     # "grid_ho.vtu.pvtu".
     fout_name = string(OUTPUT_DIR, "/", file_name)
 
-    vtkfile = map(parts) do part
+    vtkfile = let part = _je_part(parts)
         vtkf = pvtk_grid(fout_name, view(mesh.coords,1,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin), view(mesh.coords,3,1:mesh.npoin), cells, compress=false;
                         part=part, nparts=nparts, ismain=(part==1))
         vtkf["part", VTKCellData()] = ones(isel -1) * part
         vtkf
     end
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
     # outfiles = vtk_save(vtkfile)
 end
 
@@ -953,6 +924,8 @@ function write_vtk_sphere_grid(mesh::St_mesh,
                                OUTPUT_DIR::String;
                                q       = nothing,
                                extra   = nothing,
+                               time    = nothing,
+                               dsgs    = nothing,
                                verbose = true)
 
     if !isdir(OUTPUT_DIR)
@@ -1016,6 +989,17 @@ function write_vtk_sphere_grid(mesh::St_mesh,
                  mesh.coords[2, 1:mesh.npoin],
                  mesh.coords[3, 1:mesh.npoin],
                  cells, compress = false)
+    end
+
+    # Make every spherical snapshot self-describing and restartable. Older
+    # files remain readable when the caller supplies their known output time.
+    if time !== nothing
+        vtkf["TimeValue", VTKFieldData()] = Float64(time)
+        vtkf["restart_nparts", VTKFieldData()] = Float64(nparts)
+        vtkf["restart_nop", VTKFieldData()] = Float64(ngl - 1)
+        vtkf["gel_id", VTKCellData()] = repeat(Float64.(mesh.el2gel); inner=(ngl - 1)^2)
+        vtkf["ad_lvl", VTKCellData()] = repeat(Float64.(mesh.ad_lvl); inner=(ngl - 1)^2)
+        dsgs === nothing || _write_sphere_history!(vtkf, dsgs)
     end
 
     # The GLOBAL node number, not the local one: across a panel seam — or a
@@ -1190,6 +1174,7 @@ function read_output(SD, INPUT_DIR::String, inputs, npoin, outformat::HDF5; nvar
     
     #println(string(" # Reading restart HDF5 file:", INPUT_DIR, "*.h5 ...  ") )
     q, qe = read_hdf5(SD, INPUT_DIR, inputs, npoin, nvar)
+    rank = MPI.Comm_rank(get_mpi_comm())
     println_rank(string(" # Reading restart HDF5 file:", INPUT_DIR, "*.h5 ... DONE") ; msg_rank = rank)
 
     return q, qe
@@ -1273,6 +1258,36 @@ function read_hdf5(SD, INPUT_DIR::String, inputs, npoin, nvar)
     return q, qe
 end
 
+function _vtu_header(filename)
+    raw_start, hdr = open(filename, "r") do f
+        # Restart history can make the XML header longer than a single block.
+        header = readuntil(f, "<AppendedData")
+        eof(f) && error("No <AppendedData> section in $filename")
+        skipchars(isspace, f)
+        readuntil(f, '>')
+        skipchars(isspace, f)
+        read(f, UInt8) == UInt8('_') || error("No '_' marker after <AppendedData> in $filename")
+        position(f), header
+    end
+
+    m = match(r"header_type=\"(\w+)\"", hdr)
+    HeaderT = (m !== nothing && m[1] == "UInt32") ? UInt32 : UInt64
+
+    return raw_start, hdr, HeaderT
+end
+
+function _vtu_connectivity(filename, count)
+    raw, header, HeaderT = _vtu_header(filename)
+    m = match(r"""<DataArray[^>]*type="(Int32|Int64)"[^>]*Name="connectivity"[^>]*offset="(\d+)"[^>]*>""", header)
+    m === nothing && error("Missing VTU connectivity in $filename")
+    T = m[1] == "Int64" ? Int64 : Int32
+    open(filename, "r") do io
+        seek(io, raw + parse(Int, m[2]))
+        read(io, HeaderT) == count * sizeof(T) || error("Invalid connectivity size in $filename")
+        return read!(io, Vector{T}(undef, count))
+    end
+end
+
 """
     read_vtu_cell_data(filename, varnames) -> (Dict{String,Vector{Float64}}, Int)
 
@@ -1282,20 +1297,7 @@ appended raw-binary format (as produced by WriteVTK.jl with `compress=false`).
 Returns `(data_dict, ncells)`.
 """
 function read_vtu_cell_data(filename::String, varnames::Vector{String})
-    raw_start, hdr = open(filename, "r") do f
-        buf    = read(f, 8192)
-        needle = codeunits("<AppendedData")
-        idx    = findfirst(needle, buf)
-        idx === nothing && error("No <AppendedData> section in $filename")
-        gt  = findnext(==(UInt8('>')), buf, last(idx))
-        pos = findnext(==(UInt8('_')), buf, gt)
-        pos === nothing && error("No '_' marker after <AppendedData> in $filename")
-        pos, String(buf[1:gt-1])
-    end
-
-    m = match(r"header_type=\"(\w+)\"", hdr)
-    HeaderT = (m !== nothing && m[1] == "UInt32") ? UInt32 : UInt64
-
+    raw_start, hdr, HeaderT = _vtu_header(filename)
     m = match(r"NumberOfCells=\"(\d+)\"", hdr)
     m === nothing && error("NumberOfCells not found in $filename")
     ncells = parse(Int, m[1])
@@ -1338,30 +1340,9 @@ length `npoin` for each name in `varnames` that exists in the file.
 Also searches the `<Points>` element; pass `"__coords__"` in `varnames` to get
 the interleaved (x,y,z) array of length `3*npoin`.
 """
-function read_vtu_point_data(filename::String, varnames::Vector{String})
+function read_vtu_point_data(filename::String, varnames::Vector{String}; field_data=false)
 
-    # --- Read the XML header (everything before the binary AppendedData block) ---
-    # WriteVTK.jl always puts the XML header in the first few KB.
-    raw_start, hdr = open(filename, "r") do f
-        buf    = read(f, 8192)
-        needle = codeunits("<AppendedData")
-        idx    = findfirst(needle, buf)
-        idx === nothing &&
-            error("No <AppendedData> section found in first 8192 bytes of $filename")
-        gt  = findnext(==(UInt8('>')), buf, last(idx))
-        # The '_' marker may be separated from '>' by a newline; scan forward.
-        pos = findnext(==(UInt8('_')), buf, gt)
-        pos === nothing &&
-            error("Could not find '_' marker after <AppendedData ...> in $filename")
-        # pos is the 1-based index of '_'; first data byte is at 0-based file offset = pos
-        pos, String(buf[1:gt-1])
-    end
-
-    # --- Extract metadata from the XML header via regex ---
-    # header_type (UInt32 or UInt64)
-    m = match(r"header_type=\"(\w+)\"", hdr)
-    HeaderT = (m !== nothing && m[1] == "UInt32") ? UInt32 : UInt64
-
+    raw_start, hdr, HeaderT = _vtu_header(filename)
     # NumberOfPoints
     m = match(r"NumberOfPoints=\"(\d+)\"", hdr)
     m === nothing && error("NumberOfPoints not found in VTU header of $filename")
@@ -1396,7 +1377,7 @@ function read_vtu_point_data(filename::String, varnames::Vector{String})
             haskey(var_offsets, vname) || continue
             off    = var_offsets[vname]
             ncomp  = var_ncomps[vname]
-            n_vals = npoin * ncomp
+            n_vals = field_data ? 1 : npoin * ncomp
             seek(f, raw_start + off)
             byte_count = read(f, HeaderT)
             byte_count == UInt64(n_vals * sizeof(Float64)) ||
@@ -1710,7 +1691,7 @@ function read_vtk_restart!(q, mesh, inputs, PhysConst; output_dir="")
         inputs[:tinit]            = time_arr[1]
         inputs[:restart_vtk_iout] = Int(iout_arr[1])
         if rank == 0
-            @info " VTK restart: last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
+            @info " VTK restart: last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=" * @sprintf("%.6g s (%.2f %s)", inputs[:tinit], time_unit(inputs[:tinit])...)
         end
     else
         # Take tinit from the pvd timestamp of this dump, not from
@@ -1735,7 +1716,7 @@ function read_vtk_restart!(q, mesh, inputs, PhysConst; output_dir="")
             inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
         end
         if rank == 0
-            @info " VTK restart: snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
+            @info " VTK restart: snapshot is iter_$(inputs[:restart_vtk_iout]) at t=" * @sprintf("%.6g s (%.2f %s)", inputs[:tinit], time_unit(inputs[:tinit])...)
         end
     end
 
@@ -1804,20 +1785,21 @@ function write_p4est_checkpoint(output_dir::String, iter::Int, partitioned_model
         mkpath(dir)
     end
     MPI.Barrier(comm)
-    # save_data=0: no per-quadrant payload, forest topology only
-    # Dispatch on 2D (p4est_save) vs 3D (p8est_save) to avoid passing the wrong struct type.
-    if partitioned_model.pXest_type isa GridapP4est.P4estType
-        @outputrootonly P4est_wrapper.p4est_save(fname, partitioned_model.ptr_pXest, Cint(0))
-    else
-        @outputrootonly P4est_wrapper.p8est_save(fname, partitioned_model.ptr_pXest, Cint(0))
+    if partitioned_model isa JeForestModel
+        JeGeom.save_forest(partitioned_model.forest, fname)
+        MPI.Barrier(comm)
+        return nothing
     end
+    error("write_p4est_checkpoint: unsupported model type $(typeof(partitioned_model))")
 end
+
+include("amr_restart.jl")
 
 """
     read_vtk_amr_restart!(q, mesh, inputs; output_dir="", varnames=<gigales 7-var set>)
 
 VTK + p4est-forest AMR restart, usable by any case (2D or 3D) — pair with
-`:lrestart_amr`/`load_p4est_checkpoint_model`. Not to be confused with
+`:lrestart_amr`. Not to be confused with
 `read_vtk_restart!` (plain, non-AMR VTK restart for LESICP-style cases).
 Reads primitive point-data fields written by `user_uout!` (named `varnames`
 — must match the case's own `qoutvars`) and reconstructs the conserved state
@@ -1833,10 +1815,8 @@ Optional (auto-detected from simulation.pvd if absent):
 """
 function read_vtk_amr_restart!(q, mesh, inputs; output_dir="",
                            varnames=["ρ", "ρu", "ρv", "ρw", "hl", "ρqt", "ρqp", "pressure"])
-    comm = MPI.COMM_WORLD
+    comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
-    part = rank + 1
-
     vtk_dir = get(inputs, :restart_vtk_input_dir, output_dir)
 
     # Auto-detect iout and tinit from simulation.pvd if not provided
@@ -1854,7 +1834,7 @@ function read_vtk_amr_restart!(q, mesh, inputs; output_dir="",
         inputs[:tinit]            = time_arr[1]
         inputs[:restart_vtk_iout] = Int(iout_arr[1])
         if rank == 0
-            @info " VTK restart: last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
+            @info " VTK restart: last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=" * @sprintf("%.6g s (%.2f %s)", inputs[:tinit], time_unit(inputs[:tinit])...)
         end
     else
         # Take tinit from the pvd timestamp of this dump, not from
@@ -1879,17 +1859,14 @@ function read_vtk_amr_restart!(q, mesh, inputs; output_dir="",
             inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
         end
         if rank == 0
-            @info " VTK restart: snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
+            @info " VTK restart: snapshot is iter_$(inputs[:restart_vtk_iout]) at t=" * @sprintf("%.6g s (%.2f %s)", inputs[:tinit], time_unit(inputs[:tinit])...)
         end
     end
 
-    iout     = inputs[:restart_vtk_iout]
-    nparts   = MPI.Comm_size(comm)
-    part_str = lpad(part, ndigits(nparts), '0')
-    fname    = joinpath(vtk_dir, "iter_$(iout)", "iter_$(iout)_$(part_str).vtu")
-
+    iout = inputs[:restart_vtk_iout]
+    files, ends = _amr_piece_layout(vtk_dir, iout, mesh, comm)
     if rank == 0
-        @info " Reading VTK restart from: $fname"
+        @info "AMR restart: $(length(files)) saved VTU pieces → $(MPI.Comm_size(comm)) MPI ranks"
     end
 
     if !function_exists(@__MODULE__, :user_read_vtu_point_data!)
@@ -1910,23 +1887,9 @@ user_read_vtu_point_data! not found. Define it in your problem's user_primitives
 """)
     end
 
-    vars, npoin_vtk = read_vtu_point_data(fname, vcat(varnames, "__coords__"))
-
-    npoin_vtk == mesh.npoin ||
-        error("Rank $rank: VTK point count ($npoin_vtk) ≠ mesh.npoin ($(mesh.npoin)).")
-
-    ip_map = vtk_to_mesh_ipmap(vars["__coords__"], @view(mesh.coords[1,:]), @view(mesh.coords[2,:]), @view(mesh.coords[3,:]))
-
-    user_read_vtu_point_data!(q, vars, ip_map, mesh)
-
-    cdata, _ = read_vtu_cell_data(fname, ["gel_id", "ad_lvl"])
-    if haskey(cdata, "ad_lvl") && haskey(cdata, "gel_id")
-        stride = (mesh.ngl - 1)^mesh.nsd
-        for iel = 1:mesh.nelem
-            icell = (iel - 1) * stride + 1
-            @assert Int(cdata["gel_id"][icell]) == mesh.el2gel[iel] "gel_id mismatch at iel=$iel"
-            mesh.ad_lvl[iel] = Int(cdata["ad_lvl"][icell])
-        end
+    _amr_read_checked(comm) do
+        vars = _amr_local_fields(mesh, files, ends, varnames)
+        user_read_vtu_point_data!(q, vars, 1:mesh.npoin, mesh)
     end
 
     if rank == 0

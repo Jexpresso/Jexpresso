@@ -138,7 +138,7 @@ function inviscid_rhs_el_laguerre!(u, params, connijk_lag, qe, x, y, lsource, SD
     lref = _lag_subtract_reference(params.SOL_VARS_TYPE)
     Fr = zeros(eltype(params.F_lag), params.neqs); Gr = similar(Fr); Sr = similar(Fr)
 
-    xmin = params.xmin; xmax = params.xmax; ymax = params.ymax
+    xmin = params.xmin; xmax = params.xmax; ymax = params.ymax; ymin = params.ymin
     for iel=1:params.mesh.nelem_semi_inf
         
         for j=1:params.mesh.ngr, i=1:params.mesh.ngl
@@ -155,7 +155,7 @@ function inviscid_rhs_el_laguerre!(u, params, connijk_lag, qe, x, y, lsource, SD
                              @view(params.uaux[ip,:]),
                              @view(qe[ip,:]),          #ρref 
                              params.mesh.npoin, params.CL, params.SOL_VARS_TYPE;
-                             neqs=params.neqs, x=x[ip],y=y[ip], xmax = xmax, xmin=xmin, ymax=ymax)
+                             neqs=params.neqs, x=x[ip],y=y[ip], xmax = xmax, xmin=xmin, ymax=ymax, ymin=ymin)
             end
             if lref
                 user_flux!(Fr, Gr, SD, @view(qe[ip,:]), @view(qe[ip,:]), params.mesh,

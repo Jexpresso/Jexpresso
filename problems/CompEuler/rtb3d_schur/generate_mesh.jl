@@ -1,27 +1,9 @@
 #!/usr/bin/env julia
-#
-# generate_mesh.jl -- build rtb3d_20x20x80.msh from the .geo beside it, using
-#                     the gmsh SDK that GridapGmsh already ships.
-#
-#   julia --project=. problems/CompEuler/rtb3d_schur/generate_mesh.jl [out.msh]
-#
-# WHY THIS EXISTS RATHER THAN "just run gmsh"
-# -------------------------------------------
-# The mesh is 2.1M gridpoints and 32000 elements, which is too big to keep in
-# the repository and trivial to rebuild -- but rebuilding it needs a gmsh, and
-# `gmsh` is often not on PATH even on a machine that can run Jexpresso. It does
-# not have to be: GridapGmsh is already a dependency and it ships the SDK with
-# its Julia API, so the mesher is present in any environment where the code
-# runs at all. This drives that one.
-#
-# It writes format 4.1, which is what every other .msh in problems/ is and what
-# `tools/inspect_msh.jl` and `tools/reorder_msh_columns.jl` parse. 2.2 also
-# loads fine through GridapGmsh and is far easier to read by eye -- a flat node
-# list and a flat element list rather than per-entity blocks -- but those two
-# tools reject it (2.2's `4 -5000 -5000 10000` node line trips the entity-block
-# parser), and keeping the repository's own tooling working on this mesh is
-# worth more than being able to `head` it.
-using GridapGmsh: gmsh
+# Generate the mesh with the Gmsh SDK bundled by gmsh_jll.
+#   julia --project=. problems/CompEuler/rtb3d_schur/generate_mesh.jl [nx ny nz]
+
+import gmsh_jll
+include(gmsh_jll.gmsh_api)
 
 #
 # SIZE. With no arguments this builds the 20 x 20 x 80 the deck defaults to.

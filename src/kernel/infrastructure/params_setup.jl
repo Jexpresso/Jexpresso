@@ -32,7 +32,7 @@ function params_setup(sem,
                       OUTPUT_DIR::String,
                       T,
                       tspan = [T(inputs[:tinit]), T(inputs[:tend])];
-                      coupling = nothing)
+                      coupling = nothing, restored_amr_state = false)
     
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
@@ -73,6 +73,18 @@ function params_setup(sem,
                              sem.mesh.ngl,
                              T, backend;
                              neqs=qp.neqs)
+
+    # Fields the source term differentiates, and their derivatives
+    # (:lsource_derivatives; see build_gradient_el! in operators.jl)
+    nsource_fields = Int64(get(inputs, :nsource_fields, 0))
+    source_fields  = allocate_source_fields(sem.mesh.SD,
+                                            sem.mesh.ngl,
+                                            T, backend;
+                                            nfields=nsource_fields)
+    Sf    = source_fields.f
+    dSfdx = source_fields.dfdx
+    dSfdy = source_fields.dfdy
+    dSfdz = source_fields.dfdz
 
     fijk   = allocate_fijk(sem.mesh.SD,
                            sem.mesh.ngl,
@@ -339,16 +351,19 @@ function params_setup(sem,
             println(" # start conformity4ncf_q!")
         end
         g_dss_cache_qp = setup_assembler(sem.mesh.SD, qp.qn, sem.mesh.ip2gip, sem.mesh.gip2owner)
-        conformity4ncf_q!(qp.qn, rhs_el_tmp, @view(utmp[:,:]), vaux,
-                          g_dss_cache_qp,
-                          sem.mesh.SD, 
-                          sem.QT, sem.mesh.connijk,
-                          sem.mesh, sem.matrix.Minv, 
-                          sem.metrics.Je, sem.ω, sem.AD, 
-                          q_el, q_el_pro,
-                          cache_ghost_p, q_ghost_p,
-                          cache_ghost_c, q_ghost_c,
-                          sem.interp; ladapt=inputs[:ladapt], neqs=qp.neqs)
+        # A checkpoint already contains the evolved solution on this mesh.
+        if !restored_amr_state
+            conformity4ncf_q!(qp.qn, rhs_el_tmp, @view(utmp[:,:]), vaux,
+                              g_dss_cache_qp,
+                              sem.mesh.SD,
+                              sem.QT, sem.mesh.connijk,
+                              sem.mesh, sem.matrix.Minv,
+                              sem.metrics.Je, sem.ω, sem.AD,
+                              q_el, q_el_pro,
+                              cache_ghost_p, q_ghost_p,
+                              cache_ghost_c, q_ghost_c,
+                              sem.interp; ladapt=inputs[:ladapt], neqs=qp.neqs)
+        end
         conformity4ncf_q!(qp.qe, rhs_el_tmp, @view(utmp[:,:]), vaux, 
                           g_dss_cache_qp,
                           sem.mesh.SD, 
@@ -462,6 +477,9 @@ function params_setup(sem,
     #     [:,5]   = :μ[5]·μ/Pr_t          θ
     ldsgs     = inputs[:lvisc] == true && inputs[:visc_model] == DSGS()
     ldsgs_mhd = inputs[:lvisc] == true && (inputs[:visc_model] == DSGS_MHD() || inputs[:visc_model] == DSGS_SW())
+    # order of the residual sensor's backward difference (mod_inputs.jl,
+    # :dsgs_bdf_order; 2 for the legacy sensor, which mod_inputs enforces)
+    dsgs_k    = Int(get(inputs, :dsgs_bdf_order, 2))
     if ldsgs || ldsgs_mhd
         μ_dsgs       = KernelAbstractions.zeros(backend, TFloat,
                                                 Int64(sem.mesh.nelem), Int64(qp.neqs))
@@ -500,6 +518,17 @@ function params_setup(sem,
             dsgs_qnm1[:,i] = @view(qp.qn[:,i])
             dsgs_qnm2[:,i] = @view(qp.qn[:,i])
         end
+        # :dsgs_bdf_order = k ≠ 2 (mod_inputs.jl). BDF-k needs qⁿ⁻³ … qⁿ⁻ᵏ as
+        # well — dsgs_qhist[j] is qⁿ⁻⁽ʲ⁺²⁾, seeded like the three above — and
+        # the kernels keep their three-term stencil wt[1]·q + wt[2]·qA + wt[3]·qB
+        # because the history part of the difference, Σⱼ wⱼqⁿ⁻ʲ, is summed
+        # into dsgs_hcomb first and handed to them with the weights (w₀, 1, 0)
+        # (rhs.jl, _dsgs_bdf_combine!). BDF2 keeps its own path, so k = 2
+        # allocates nothing here and runs exactly as before.
+        dsgs_qhist = [copy(dsgs_qn) for _ in 1:max(0, dsgs_k - 2)]
+        dsgs_hcomb = dsgs_k == 2 ? KernelAbstractions.zeros(backend, TFloat, 1, 1) :
+                                   KernelAbstractions.zeros(backend, TFloat,
+                                                            Int64(size(qp.qn,1)), Int64(size(qp.qn,2)))
         dsgs_avg   = KernelAbstractions.zeros(backend, TFloat, Int64(qp.neqs))
         dsgs_denom = KernelAbstractions.zeros(backend, TFloat, Int64(qp.neqs))
         # Scratch of the kernels (allocation-free RHS): element mean/spread
@@ -527,6 +556,8 @@ function params_setup(sem,
         dsgs_qn    = KernelAbstractions.zeros(backend, TFloat, 1, 1)
         dsgs_qnm1  = KernelAbstractions.zeros(backend, TFloat, 1, 1)
         dsgs_qnm2  = KernelAbstractions.zeros(backend, TFloat, 1, 1)
+        dsgs_qhist = typeof(dsgs_qn)[]
+        dsgs_hcomb = KernelAbstractions.zeros(backend, TFloat, 1, 1)
         dsgs_avg   = KernelAbstractions.zeros(backend, TFloat, 1)
         dsgs_denom = KernelAbstractions.zeros(backend, TFloat, 1)
         dsgs_avg_e = KernelAbstractions.zeros(backend, TFloat, 1)
@@ -556,6 +587,9 @@ function params_setup(sem,
     # stage stencil of the residual's time derivative (rhs.jl, _dsgs_stencil)
     dsgs_wt    = Ref{NTuple{3,Float64}}((0.0, 0.0, 0.0))
     dsgs_stage = Ref{Bool}(false)
+    # true while the stencil is the precombined BDF-k one (dsgs_hcomb, weights
+    # (w₀, 1, 0)); set at every call by rhs.jl, read by _dsgs_stencil
+    dsgs_hcomb_on = Ref{Bool}(false)
     dsgs_ref_done = Ref{Bool}(false)
     dsgs_have_ref = Ref{Bool}(false)
     dsgs_bdy_done  = Ref{Bool}(false)
@@ -576,6 +610,7 @@ function params_setup(sem,
 
     # setup timer
     timers = Dict{String, MPIFunctionTimer}()
+    swe_limiter_diag = ShallowWaterLimiterDiagnostics()
 
     # LES statistics z-level cache (computed once, shared across timesteps)
     nprofiles        = length(inputs[:lesprofile_vars])
@@ -614,6 +649,7 @@ function params_setup(sem,
         inputs[:llaguerre_1d_right] || inputs[:llaguerre_1d_left])
         g_dss_cache = setup_assembler(sem.mesh.SD, RHS, sem.mesh.ip2gip, sem.mesh.gip2owner)
         params = (backend, T, F, G, H, S,
+                  Sf, dSfdx, dSfdy, dSfdz, nsource_fields,
                   uaux, vaux, utmp, fluxaux,
                   ubdy, gradu, bdy_flux, #for B.C.
                   rhs_el, rhs_diff_el, rhs_el_tmp,
@@ -641,6 +677,7 @@ function params_setup(sem,
                   metrics = sem.metrics[1], metrics_lag = sem.metrics[2], 
                   inputs, VT = inputs[:visc_model], visc_coeff, μ_dsgs, μ_dsgs_pnode, visc_coeff_dsgs,
                   dsgs_qn, dsgs_qnm1, dsgs_qnm2, dsgs_avg, dsgs_denom, dsgs_thist, dsgs_nhist, dsgs_wt, dsgs_stage,
+                  dsgs_bdf_order = dsgs_k, dsgs_qhist, dsgs_hcomb, dsgs_hcomb_on,
                   dsgs_avg_e, dsgs_den_e, dsgs_qmin, dsgs_qmax, dsgs_nmin, dsgs_nmax, dsgs_hnod, dsgs_Rnod, dsgs_mnod, dsgs_μloc, dsgs_rhs_ref, dsgs_rhs_res, dsgs_qe_flat, dsgs_ref_done, dsgs_have_ref, dsgs_bdy_done, dsgs_bdy_pairs, dsgs_legacy, dsgs_global_norms, dsgs_local_norms,
                   WM,
                   sem.matrix.M, sem.matrix.Minv, g_dss_cache=g_dss_cache, tspan,
@@ -651,6 +688,7 @@ function params_setup(sem,
                   les_bottom_cache,
                   sgs,
                   sgs_stress,
+                  swe_limiter_diag,
                   timers,
                   bc_cons = bc_cons,
                   lnc_facets,
@@ -670,6 +708,7 @@ function params_setup(sem,
                   rhs_diffξ_el, rhs_diffη_el, rhs_diffζ_el, μ_max,
                   uprimitive,
                   F, G, H, S,
+                  Sf, dSfdx, dSfdy, dSfdz, nsource_fields,
                   F_surf, S_face, S_flux, M_surf_inv = sem.matrix.M_surf_inv, M_edge_inv = sem.matrix.M_edge_inv,
                   flux_gpu, source_gpu, qbdy_gpu,
                   flux_micro, source_micro, adjusted, Pm,
@@ -683,6 +722,7 @@ function params_setup(sem,
                   sem.basis, sem.ω, sem.mesh, sem.metrics,
                   thermo_params, VT = inputs[:visc_model], visc_coeff, μ_dsgs, μ_dsgs_pnode, visc_coeff_dsgs,
                   dsgs_qn, dsgs_qnm1, dsgs_qnm2, dsgs_avg, dsgs_denom, dsgs_thist, dsgs_nhist, dsgs_wt, dsgs_stage,
+                  dsgs_bdf_order = dsgs_k, dsgs_qhist, dsgs_hcomb, dsgs_hcomb_on,
                   dsgs_avg_e, dsgs_den_e, dsgs_qmin, dsgs_qmax, dsgs_nmin, dsgs_nmax, dsgs_hnod, dsgs_Rnod, dsgs_mnod, dsgs_μloc, dsgs_rhs_ref, dsgs_rhs_res, dsgs_qe_flat, dsgs_ref_done, dsgs_have_ref, dsgs_bdy_done, dsgs_bdy_pairs, dsgs_legacy, dsgs_global_norms, dsgs_local_norms,
                   sem.matrix.M, sem.matrix.Minv, g_dss_cache=g_dss_cache,
                   tspan, Δt, xmax, xmin, ymax, ymin, zmin, zmax,
@@ -696,6 +736,7 @@ function params_setup(sem,
                   sgs,
                   sgs_stress,
                   OUTPUT_DIR,
+                  swe_limiter_diag,
                   timers,
                   sem.interp, sem.project, sem.nparts, sem.distribute,
                   bc_cons = bc_cons,

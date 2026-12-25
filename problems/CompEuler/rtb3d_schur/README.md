@@ -43,9 +43,9 @@ leaves for the Krylov iteration scales with h_x/h_z. 4:1 is where the mock sweep
 found the reduction most favourable.
 
 `rtb3d_20x20x80.msh` is committed. Rebuild it, or a variant, with
-`julia --project=. problems/CompEuler/rtb3d_schur/generate_mesh.jl [nx ny nz]`
-— it drives the gmsh SDK that GridapGmsh already ships, so no `gmsh` on PATH is
-needed. `DBG_MESH=10x10x40` selects the smaller variant (same 4:1, 270,681
+`julia --project=. problems/CompEuler/rtb3d_schur/generate_mesh.jl [nx ny nz]`.
+The script uses the Gmsh SDK bundled with `gmsh_jll`.
+`DBG_MESH=10x10x40` selects the smaller variant (same 4:1, 270,681
 points), which fits on one rank.
 
 ## Running it

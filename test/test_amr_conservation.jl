@@ -59,6 +59,10 @@ function run_amr(distribute, output)
     sem, model = JE.sem_setup(inputs, MPI.Comm_size(comm), distribute)
     qp = JE.initialize(sem.mesh.SD, 0, sem.mesh, inputs, output, Float64)
     p, u = JE.params_setup(sem, qp, inputs, output, Float64, JE.build_tspan(inputs, Float64))
+    # A periodic copy must receive the same projected value as its owner.
+    constant = ones(p.mesh.npoin, 1)
+    JE._ncm_project!(constant, 1, JE._schur_ncmats(p), p, p.g_dss_cache, p.vaux)
+    @test MPI.Allreduce(maximum(abs, constant .- 1), MPI.MAX, comm) < 1e-12
     before = mass_budget(p, u, element_weights(p))
     sol = JE.time_loop!(inputs, p, u, model)
     weights = element_weights(sol.prob.p)
@@ -72,7 +76,7 @@ function run_amr(distribute, output)
 end
 
 cd(dirname(@__DIR__)) do
-    JE.with_mpi() do distribute
+    let distribute = JE.je_partition(JE.get_mpi_comm())
         mktempdir() do output
             before, after, t, tend, projected = run_amr(distribute, output)
             @testset "3D AMR mass conservation" begin

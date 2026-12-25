@@ -336,11 +336,9 @@ test, so you rarely set it by hand.
 
 ### `JEXPRESSO_PREFETCHED_MESH_CACHE` and `JEXPRESSO_PREFETCHED_SEM_CACHE`
 
-These are *not* shell environment variables — they are Julia-level
-`Ref`s set by `je_prefetch_caches!` during the coupling handshake to
-ship pre-loaded mesh / SEM-preprocess caches into the `with_mpi`
-block. Listed here so a `grep` for `JEXPRESSO_` finds them, but
-nothing about them is settable from outside Julia.
+During the coupling handshake, `je_prefetch_caches!` stores the mesh and
+SEM preprocessing data in these Julia `Ref`s for the driver to reuse.
+They are internal to Julia and cannot be set from the shell.
 
 ---
 
@@ -406,7 +404,7 @@ before `ONNXRunTime.load_inference`:
 |---------------------------|--------|------------------------------------------------------|
 | `OMP_NUM_THREADS`         | `1`    | Prevent oversubscription when MPI ranks share cores. |
 | `ORT_NUM_THREADS`         | `1`    | Same, for the ONNXRunTime inference session.         |
-| `OPENBLAS_NUM_THREADS`    | `1`    | Same, for the BLAS inside Gridap / LinearAlgebra.    |
+| `OPENBLAS_NUM_THREADS`    | `1`    | Limit OpenBLAS to one thread per MPI process.        |
 
 These are written to `ENV[...]` rather than read from it; they
 override whatever the user had configured, and unlike `FI_PROVIDER`
@@ -492,7 +490,6 @@ the level of the usual round-off divergence. On one rank `"rank"` and
 | `JEXPRESSO_ALLOC_SUMMARY`         | bool   | `false`     | End-of-run timing/allocation table               |
 | `JEXPRESSO_PRECOMPILE_WARMUP`     | bool   | `true`      | One-step JIT warm-up before real solve           |
 | `JEXPRESSO_PRECOMPILE_WORKLOAD`   | bool   | `false`     | Run a 3-step solve during package precompilation |
-| `JEXPRESSO_STEP_HEARTBEAT`        | bool   | `false`     | Per-step progress prints during solve            |
 | `JEXPRESSO_CI_OUTPUT`             | bool   | `1`         | CI mode forces hdf5/none/overwrite output        |
 | `JEXPRESSO_CI_OUTFORMAT`          | string | `hdf5`      | Which format CI mode forces (`hdf5` \| `vtk`)    |
 | `FI_PROVIDER`                     | string | (unset)     | libfabric provider; set only for the precompile workload |
@@ -506,7 +503,7 @@ the level of the usual round-off divergence. On one rank `"rank"` and
 | Key                    | Type | Default | Purpose                                   |
 |------------------------|------|---------|-------------------------------------------|
 | `:dsgs_norms`          | str  | `"rank"` | DynSGS normalization scope: `"rank"` (rank-local, no reductions), `"domain"` (MPI-global, the papers'), `"element"` (DSGS_MHD, per element) |
-| `:dsgs_CR`             | real | `1.0`   | Dao & Nazarov's $C_R$: residual viscosity $C_R h^2 R$ (their eq. 4.10; was `:dsgs_C1`) |
+| `:dsgs_C1`             | real | `1.0`   | $C_1$ of the DynSGS-MHD paper, eq. 14 (Dao & Nazarov's $C_R$): residual viscosity $C_1 h^2 R$ (their eq. 4.10). Named `:dsgs_CR` until Nov 2026; that name is now an error |
 | `:dsgs_Cmax`           | real | `0.5`   | Dao & Nazarov's $C_{max}$: first-order viscosity $C_{max} h \lambda_{max}$ (their §4.2; was `:dsgs_C2`) |
 | `:dsgs_Cmin`           | real | `0.0`   | Background floor $C_{min} h \lambda_{max}$ on the coefficient; not in the paper (was `:dsgs_C0`) |
 | `:dsgs_Cl`             | real | `0.0`   | Dao & Nazarov's $C_l$ in the local-jump normalization (their eq. 4.7); paper 0.4, nodal form |

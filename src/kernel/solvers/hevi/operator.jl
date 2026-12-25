@@ -1047,7 +1047,7 @@ function hevi_apply_A!(out::AbstractMatrix, V::AbstractMatrix, params, op::HEVIO
                                 mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
                                 params.q_el, params.q_el_pro, params.q_ghost_c,
                                 mesh.IPc_list, mesh.IPp_list, mesh.IPp_list_cg,
-                                mesh.gip2ip, mesh.cgip_local, ngl-1, params.interp)
+                                mesh.gip2ip, mesh.cgip_local, ngl-1, params.interp, mesh.ip_dup_next)
         end
     end
     HEVI_DIRICHLET_WALLS[] && _hevi_zero_wall_rows!(RHS, op)

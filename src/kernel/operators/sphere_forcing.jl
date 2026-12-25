@@ -603,23 +603,9 @@ end
 
 function sphere_forcing_apply!(RHS::AbstractMatrix{TF}, q, qe,
                                fc::St_sphere_forcing{TF}, npoin::Int) where {TF}
-    uF = fc.uF
-    νr = fc.νr
-    νh = fc.νh
-
-    @inbounds for ip = 1:npoin
-        φ = q[ip,1]
-        RHS[ip,2] += φ*uF[ip,1] - νr*q[ip,2]
-        RHS[ip,3] += φ*uF[ip,2] - νr*q[ip,3]
-        RHS[ip,4] += φ*uF[ip,3] - νr*q[ip,4]
+    for ip = 1:npoin
+        _sphere_forcing_node!(ip, RHS, q, qe, fc.uF, fc.νr, fc.νh)
     end
-
-    if νh > 0
-        @inbounds for ip = 1:npoin
-            RHS[ip,1] -= νh*(q[ip,1] - qe[ip,1])
-        end
-    end
-
     return RHS
 end
 
@@ -632,4 +618,16 @@ sphere_forcing_report(::Nothing) = ""
 function sphere_forcing_report(fc::St_sphere_forcing)
     return @sprintf("  ε = %.3e (%.3f ε₀)  α = %.3e",
                     Float64(fc.εreal), Float64(fc.εreal)/Float64(fc.ε₀), Float64(fc.α))
+end
+
+@inline function _sphere_forcing_node!(ip, rhs, q, qe, uF, νr, νh)
+    @inbounds begin
+        for j in 1:3
+            rhs[ip,j+1] += q[ip,1]*uF[ip,j] - νr*q[ip,j+1]
+        end
+        if νh > 0
+            rhs[ip,1] -= νh*(q[ip,1] - qe[ip,1])
+        end
+    end
+    return nothing
 end

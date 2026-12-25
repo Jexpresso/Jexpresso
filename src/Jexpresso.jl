@@ -31,6 +31,7 @@ if ccall(:jl_generating_output, Cint, ()) == 0
     MPI.Init()
 end
 using KernelAbstractions
+import JACC
 # PERF: the following five `using`s eagerly load big package binaries
 # on every MPI rank (Revise ~150 MB, BenchmarkTools, SnoopCompile,
 # UnicodePlots, Geodesy) and were not referenced anywhere in the source
@@ -109,25 +110,11 @@ using Serialization
 # using UnicodePlots
 using Printf
 
-using Gridap
-using Gridap.Arrays
-using Gridap.Arrays: Table
-using Gridap.Geometry
-using Gridap.Fields
-using Gridap.ReferenceFEs
-using Gridap.CellData
-using Gridap.Adaptivity
-# PERF: `using Gridap.Geometry: GridMock` was unused (only re-imported
-# in src/kernel/mesh/Geom.jl, never referenced). Removed.
-using GridapDistributed
-using PartitionedArrays
-using GridapGmsh
-
 import Jansson_jll
-using GridapP4est
-using P4est_wrapper
+import JeGeom
 
 using PrecompileTools
+import Preferences   # the coupled precompile workload's case (bottom of this file)
 
 
 TInt   = Int64
@@ -143,6 +130,11 @@ const TFloat = get(ENV, "JEXPRESSO_PREC", "64") == "32" ? Float32 : Float64
 const TSolve = get(ENV, "JEXPRESSO_PREC_SOLVE", "64") == "32" ? Float32 : TFloat
 cpu    = true
 
+# AMR refinement flag values (Cint, matching p4est user_data convention).
+const nothing_flag = Cint(0)
+const refine_flag  = Cint(1)
+const coarsen_flag = Cint(2)
+
 using DocStringExtensions
 using Profile          # take_heap_snapshot, for the JEXPRESSO_HEAP_SNAP probe
 
@@ -151,6 +143,8 @@ include(joinpath( "..", "problems", "AbstractEquations.jl"))
 include(joinpath( "macros", "je_macros.jl"))
 
 include(joinpath( "auxiliary", "timing.jl"))
+
+include(joinpath( "auxiliary", "time_format.jl"))
 
 include(joinpath( "kernel", "abstractTypes.jl"))
 
@@ -189,6 +183,11 @@ include(joinpath( "kernel", "physics", "sgsStructs.jl"))
 
 include(joinpath( "kernel", "physics", "SGS.jl"))
 
+# Integrator-independent shallow-water state limiting plus OrdinaryDiffEq
+# stage/accepted-step adapters.
+include(joinpath( "kernel", "physics", "shallow_water_limiter.jl"))
+include(joinpath( "kernel", "physics", "shallow_water_volume.jl"))
+
 # Node-wise realizability repair for the compressible Euler state. Own module,
 # own directory: Positivity.jl is self-contained numerics with no Jexpresso
 # dependency, positivity_driver.jl is the adapter. OFF unless a deck sets
@@ -210,6 +209,11 @@ include(joinpath( "kernel", "physics", "radiative_heating.jl"))
 include(joinpath( "kernel", "physics", "optical_depth_integral.jl"))
 
 include(joinpath( "kernel", "mesh", "Geom.jl"))
+
+include(joinpath( "kernel", "mesh", "jegeom_io.jl"))
+
+include(joinpath( "kernel", "mesh", "jegeom_model.jl"))
+include(joinpath( "kernel", "mesh", "jegeom_forest.jl"))
 
 include(joinpath( "kernel", "mesh", "mesh.jl"))
 
@@ -251,6 +255,7 @@ include(joinpath( "kernel", "boundaryconditions", "bc_constraints.jl"))
 include(joinpath( "kernel", "operators", "operators.jl"))
 
 include(joinpath( "kernel", "operators", "dg_fluxes.jl"))
+include(joinpath( "kernel", "operators", "fv.jl"))
 
 include(joinpath( "kernel", "operators", "volume_fluxes_2d.jl"))
 
@@ -260,6 +265,15 @@ include(joinpath( "kernel", "operators", "rhs.jl"))
 
 # SEM right-hand side on the spherical shell (+ the modal filter).
 include(joinpath( "kernel", "operators", "sphere_rhs.jl"))
+
+# The DynSGS coefficient on the shell (:visc_model => DSGS_SW()): uses the
+# DynSGS helpers of SGS.jl; called from the kernel of sphere_rhs.jl and from
+# the shell time loop.
+include(joinpath( "kernel", "operators", "sphere_dsgs.jl"))
+
+# Gridded monthly wind-stress climatologies.  The reader/interpolator is mesh
+# independent; the spherical builder samples the data once at SEM nodes.
+include(joinpath( "kernel", "operators", "seasonal_wind_stress.jl"))
 
 # Stochastic small-scale forcing and large-scale dissipation on the shell
 # (Scott & Polvani 2007). Needs St_sphere_params and the DSS helper from
@@ -358,7 +372,11 @@ include(joinpath( "kernel", "rom", "pod.jl"))
 
 # SSP-RK3 time loop for the spherical shell, with the Lagrange projection
 # applied at every stage.
+include(joinpath( "kernel", "solvers", "sphere_walls.jl"))
 include(joinpath( "kernel", "solvers", "sphere_time_loop.jl"))
+include(joinpath( "kernel", "solvers", "sphere_amr.jl"))
+include(joinpath("kernel", "operators", "sphere_rhs_jacc.jl"))
+include(joinpath("kernel", "solvers", "sphere_jacc.jl"))
 
 include(joinpath("kernel", "operators", "Axb_rad_mpi.jl"))
 
@@ -396,6 +414,8 @@ include(joinpath( "io", "les_projection.jl"))
 include(joinpath( "io", "mod_print_io.jl"))
 
 include(joinpath( "io", "write_output.jl"))
+include(joinpath( "io", "shallow_water_restart.jl"))
+include(joinpath( "io", "mass_diagnostic.jl"))
 
 # Nodal fields on a pixel raster (flat and spherical), and the POD figures
 # drawn on them.
@@ -437,6 +457,94 @@ include(joinpath( "auxiliary", "checks.jl"))
 # run.jl (included at module-body time when invoked as a script) reads it.
 const _LOADED_CASE_DIR  = Ref{String}("")
 const _CASE_FILE_MTIMES = Dict{String,Float64}()
+
+# The case the coupled precompile workload baked into this package image, as
+# "eqs/eqs_case" ("" for none). Set by the workload at the bottom of this file
+# and serialised with the image; run.jl compares it with a coupled launch.
+const _COUPLED_PRECOMPILE_CASE = Ref{String}("")
+
+# run.jl loads a case's files with this while a package image is being
+# generated (a precompile workload). A plain include() records the file as a
+# dependency of the image, so editing the case's user_inputs.jl would mark all
+# of Jexpresso stale and rerun the whole workload at the next `using`. Loaded
+# this way, an edited case file is just reloaded at run time, as in any
+# session (run.jl compares mtimes).
+function _include_untracked(path::AbstractString)
+    tls  = task_local_storage()
+    prev = get(tls, :SOURCE_PATH, nothing)
+    tls[:SOURCE_PATH] = path    # as include() does, for includes inside the file
+    try
+        return Base.include_string(@__MODULE__, read(path, String), path)
+    finally
+        prev === nothing ? delete!(tls, :SOURCE_PATH) : (tls[:SOURCE_PATH] = prev)
+    end
+end
+
+# The coupled precompile workload bakes its case's hooks (user_source!,
+# user_flux!, initialize, …) into the package image, so they exist in every
+# process that loads it. Another case's files replace only the hooks they
+# define at exactly the same signature, and a baked hook at a more specific
+# one still wins dispatch: 3dAlya's user_source!(…, ::CL, ::TOTAL) outranks
+# kopriva's user_source!(…, ::CL, ::AbstractPert), and kopriva would run
+# 3dAlya's source term. A baked method cannot be deleted (see the note in
+# run.jl), so run.jl calls this after loading any other case: each baked method
+# the case left in place is redefined, at its own signature, to `invoke` the
+# method dispatch would pick without the baked ones. The compiler inlines the
+# `invoke`, so a call costs the same as before. Returns how many methods it
+# redirected.
+const _BAKED_HOOK_REDIRECTS = Dict{Any,Tuple{Method,Any}}()  # baked signature => (redirecting method, signature it invokes)
+
+function _redirect_baked_hooks!(case_dir::AbstractString)
+    baked = _COUPLED_PRECOMPILE_CASE[]
+    isempty(baked) && return 0
+    baked_dir = joinpath(normpath(joinpath(dirname(@__DIR__), "problems", baked)), "")
+    joinpath(normpath(case_dir), "") == baked_dir && return 0
+    mod = @__MODULE__
+    n   = 0
+    for name in names(mod; all = true)
+        startswith(string(name), '#') && continue     # keyword bodies, closures
+        isdefined(mod, name) || continue
+        f = getfield(mod, name)
+        (f isa Function && parentmodule(f) === mod && nameof(f) === name) || continue
+        ms = collect(methods(f))
+        # Still the image's, or already redirected for an earlier case.
+        baked_ms = filter(m -> startswith(normpath(string(m.file)), baked_dir) ||
+                               get(_BAKED_HOOK_REDIRECTS, m.sig, (nothing,))[1] === m, ms)
+        isempty(baked_ms) && continue
+        others = filter(m -> !any(b -> b === m, baked_ms), ms)
+        for mb in baked_ms
+            # Without the baked methods, a call that reaches mb would go to the
+            # most specific of the others whose signature covers mb's, if any.
+            cover = filter(m -> mb.sig <: m.sig, others)
+            i = findfirst(m -> all(c -> m.sig <: c.sig, cover), cover)
+            i === nothing && continue
+            to = cover[i].sig
+            r  = get(_BAKED_HOOK_REDIRECTS, mb.sig, nothing)
+            r !== nothing && r[1] === mb && r[2] == to && continue   # already goes there
+            mr = _redirect_method!(f, mb, to)
+            mr === nothing && continue
+            _BAKED_HOOK_REDIRECTS[mb.sig] = (mr, to)
+            n += 1
+        end
+    end
+    return n
+end
+
+# Redefine method `mb` of `f`, at its own signature, as an `invoke` of the
+# method of `f` at signature `to`. Returns the new method, or nothing for a
+# signature with type parameters or a vararg, which this does not rebuild.
+function _redirect_method!(f::Function, mb::Method, @nospecialize(to))
+    mb.sig isa DataType || return nothing
+    types = mb.sig.parameters[2:end]
+    any(t -> t isa Core.TypeofVararg, types) && return nothing
+    args  = [Symbol("x", i) for i in eachindex(types)]
+    tosig = Base.rewrap_unionall(Tuple{Base.unwrap_unionall(to).parameters[2:end]...}, to)
+    Core.eval(@__MODULE__,
+        :(function $(nameof(f))($((:($a::$t) for (a, t) in zip(args, types))...); kw...)
+              invoke($f, $tosig, $(args...); kw...)
+          end))
+    return only(filter(m -> m.sig == mb.sig, collect(methods(f))))
+end
 
 # ──────────────────────────────────────────────────────────────────────
 # Lazy dependency loaders.
@@ -576,24 +684,6 @@ function _ensure_hdf5_loaded!()
     return nothing
 end
 
-# ─── AMR / p4est forest ──────────────────────────────────────────────
-# GridapP4est + P4est_wrapper are touched only by the AMR-style paths:
-#   * mesh.jl  :: UniformlyRefinedForestOfOctreesDiscreteModel,
-#                 OctreeDistributedDiscreteModel, GridapP4est.pXest_copy
-#   * mesh.jl  :: load_p4est_checkpoint_model (uses P4est_wrapper.p8est_*)
-#   * sem_setup.jl :: AMR restart branch
-#   * TimeIntegrators.jl :: write_p4est_checkpoint
-# All gated by `inputs[:ladapt]`, `inputs[:linitial_refine]`,
-# `inputs[:lamr]`, or `inputs[:lrestart_amr]`.
-const _AMR_LOADED = Ref(true)
-# GridapP4est and P4est_wrapper are loaded eagerly at module load time
-# (top of Jexpresso.jl) to avoid Julia world-age errors: the @eval lazy-
-# load approach bumped the world counter after mesh.jl was compiled,
-# making OctreeDistributedDiscreteModel inaccessible from compiled code.
-function _ensure_amr_loaded!()
-    return nothing
-end
-
 # PERF: only evaluate run.jl at module-body time when this file was
 # invoked as a Julia SCRIPT (`julia src/Jexpresso.jl CompEuler 3d`).
 # When the package is being precompiled the @compile_workload block at
@@ -675,6 +765,46 @@ function run_case(eqs::AbstractString, eqs_case::AbstractString;
     # function/case-file redefinitions it performs are silent (only
     # module redefinitions print the WARNING).
     Base.invokelatest(Base.include, @__MODULE__, joinpath(@__DIR__, "run.jl"))
+    return nothing
+end
+
+
+"""
+    Jexpresso.set_coupled_precompile!(eqs, eqs_case)
+    Jexpresso.set_coupled_precompile!(nothing)
+
+Bake a coupled case into Jexpresso's package image, so that a coupled launch
+whose ranks load the package (`using Jexpresso; Jexpresso.run_case(eqs,
+eqs_case)`, as `run_coupled.sh` does) starts without compiling it first.
+`nothing` turns it off.
+
+The choice is stored in `LocalPreferences.toml` and marks the image stale;
+the next precompile — `Pkg.precompile()`, or the next `using Jexpresso` —
+runs the case dry to build it (the coupled workload at the bottom of
+src/Jexpresso.jl). That precompile takes several minutes, and happens again
+whenever Jexpresso's source changes.
+"""
+function set_coupled_precompile!(eqs::AbstractString, eqs_case::AbstractString)
+    isdir(joinpath(dirname(@__DIR__), "problems", eqs, eqs_case)) ||
+        throw(ArgumentError("no case problems/$eqs/$eqs_case"))
+    Preferences.set_preferences!(@__MODULE__,
+        "coupled_precompile" => string(eqs, "/", eqs_case); force = true)
+    return nothing
+end
+function set_coupled_precompile!(::Nothing)
+    Preferences.delete_preferences!(@__MODULE__, "coupled_precompile"; force = true)
+    return nothing
+end
+
+# One dry run of a coupled case, "eqs/eqs_case", for the coupled workload.
+function _dry_coupled_run(spec::AbstractString)
+    eqs, eqs_case = split(spec, '/')
+    push!(empty!(ARGS), String(eqs), String(eqs_case), "false")
+    # The case's relative paths, e.g. its gmsh file, are relative to the
+    # repository root, where a real launch starts.
+    cd(dirname(@__DIR__)) do
+        include(joinpath(@__DIR__, "run.jl"))
+    end
     return nothing
 end
 
@@ -769,9 +899,44 @@ end
     # practice and is a provider that actually exists there.
     _run_workload = lowercase(get(ENV, "JEXPRESSO_PRECOMPILE_WORKLOAD", "0")) in
                     ("1", "true", "yes", "on")
+
+    # ── Coupled workload ────────────────────────────────────────────────
+    # A coupled launch starts new Julia processes, and each compiles Jexpresso
+    # before its first step: about 60 % of a 3dAlya launch. Code compiled by a
+    # standalone run does not help, because a coupled run calls different
+    # specialisations — `params` carries the CouplingData and the integrator
+    # the coupling callback. So this workload runs a coupled case dry (see
+    # JEXPRESSO_DRY_COUPLING in couplingStructs.jl): no Alya, but the same code
+    # on the same types.
+    #
+    # It runs the case twice. The first run builds the case's mesh and SEM
+    # caches if they do not exist yet; the second loads them, which is the path
+    # every later real launch takes.
+    #
+    # The case comes from a preference, not an environment variable. That way,
+    # whatever triggers the next precompile (a REPL, an mpiexec rank, Pkg)
+    # bakes in the same case, and changing it marks the image stale. Set it
+    # with Jexpresso.set_coupled_precompile!("CompEuler", "3dAlya"), or with
+    # `PRECOMPILE_COUPLED=1 ./run_coupled.sh …`.
+    #
+    # It replaces the sod1d workload rather than adding to it. run.jl cannot
+    # load two cases while the image is generated, because the second case's
+    # hooks would redefine the first's methods, which is an error then.
+    #
+    # The function, not @load_preference: the macro looks the package up when it
+    # expands, and run as the script src/Jexpresso.jl this module is not one.
+    _coupled_case = Preferences.load_preference(Base.PkgId(@__MODULE__).uuid,
+                                                "coupled_precompile", "")
+    _run_coupled  = !isempty(_coupled_case)
+    if _run_coupled && !isdir(joinpath(dirname(@__DIR__), "problems", _coupled_case))
+        @warn "coupled_precompile = \"$_coupled_case\" names no case under problems/; skipping the coupled workload"
+        _run_coupled = false
+    end
+
     _fi_provider_was_set = haskey(ENV, "FI_PROVIDER")
     _fi_provider_prev    = get(ENV, "FI_PROVIDER", "")
-    if _run_workload && !_fi_provider_was_set
+    _pin_provider        = _run_workload || _run_coupled
+    if _pin_provider && !_fi_provider_was_set
         # Linux: `shm` is the network-free happy path.
         # macOS: `shm` does not exist there, and `tcp` needs an interface that
         # can host an endpoint — loopback frequently cannot, failing with
@@ -782,7 +947,30 @@ end
     end
 
     @compile_workload begin
-        if _run_workload
+        if _run_coupled
+            _env_coupled = get(ENV, "JEXPRESSO_COUPLED", nothing)
+            ENV["JEXPRESSO_COUPLED"] = "1"
+            JEXPRESSO_DRY_COUPLING[] = true
+            try
+                for _ in 1:2
+                    _dry_coupled_run(_coupled_case)   # lean driver pass (3 steps)
+                    je_reset_coupling_state!()
+                end
+                _COUPLED_PRECOMPILE_CASE[] = _coupled_case
+            catch e
+                # The image is still sound without the workload's code, so a
+                # failing workload must not fail precompilation — and with it
+                # every `using Jexpresso`. Say so, and go on.
+                @warn "the coupled precompile workload for $_coupled_case failed; the package image will not include it" exception = (e, catch_backtrace())
+            finally
+                # Nothing from the dry runs may reach the image (see
+                # je_reset_coupling_state!).
+                je_reset_coupling_state!()
+                JEXPRESSO_DRY_COUPLING[] = false
+                _env_coupled === nothing ? delete!(ENV, "JEXPRESSO_COUPLED") :
+                                           (ENV["JEXPRESSO_COUPLED"] = _env_coupled)
+            end
+        elseif _run_workload
             push!(empty!(ARGS), "CompEuler", "sod1d", "true")
             include(joinpath(@__DIR__, "run.jl"))   # lean driver pass (3 steps)
         end
@@ -790,9 +978,9 @@ end
 
     # Undo the temporary FI_PROVIDER override (no-op if we never set it, or
     # if the user had pinned it — we left theirs untouched above).
-    if _run_workload && !_fi_provider_was_set
+    if _pin_provider && !_fi_provider_was_set
         delete!(ENV, "FI_PROVIDER")
-    elseif _run_workload
+    elseif _pin_provider
         ENV["FI_PROVIDER"] = _fi_provider_prev
     end
 end

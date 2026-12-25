@@ -150,7 +150,14 @@ function user_inputs()
         #---------------------------------------------------------------------------
         # Time integration.
         #---------------------------------------------------------------------------
-        #:ljacc                => true,
+        :ljacc                => false,
+        # For dynamic AMR, use a fixed step and disable POD.
+        :lamr                 => false,
+        :amr_max_level        => 1,
+        :amr_freq             => 120,
+        :amr_depth_range      => 100.0,
+        :coarsen_depth_range  => 25.0,
+        :Δt                   => 30.0,
         :ode_solver           => CarpenterKennedy2N54(), #SSPRK33(),
         :lcfl_dt              => true,           # take Δt from the CFL condition
         :cfl                  => 1.0,

@@ -1115,7 +1115,7 @@ function _ark_slave_hanging!(u, p)
                             m.non_conforming_facets_children_ghost, p.cache_ghost_c,
                             p.q_el, p.q_el_pro, p.q_ghost_c,
                             m.IPc_list, m.IPp_list, m.IPp_list_cg,
-                            m.gip2ip, m.cgip_local, ngl - 1, p.interp)
+                            m.gip2ip, m.cgip_local, ngl - 1, p.interp, m.ip_dup_next)
     end
     return u
 end

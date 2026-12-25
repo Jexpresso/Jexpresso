@@ -664,18 +664,17 @@ function _fg_ncm_setup!(G::FiltGPU, params)
 
     # ---- the scatter's received child values -> local points
     cgl = m.cgip_local
-    drow = Int32[]
     for k = 1:length(cgl)
         lip = _fg_loc(m.gip2ip, Int(cgl[k]))
         if lip == 0
             G.nccwhy = "NCC scatter: gid $(Int(cgl[k])) has no local point"
             return nothing
         end
-        push!(drow, Int32(lip))
     end
-    tl3, ptr3, ent3, _ = _fg_csr(drow, Int32.(1:length(drow)))
+    drow, source = _nc_child_scatter_map(m)
+    tl3, ptr3, ent3, _ = _fg_csr(Int32.(drow), Int32.(source))
     G.ctgt = _fg_icu(tl3); G.cptr = _fg_icu(ptr3); G.cent = _fg_icu(ent3)
-    G.cnt = length(tl3); G.nrecv_c = length(drow)
+    G.cnt = length(tl3); G.nrecv_c = length(cgl)
     G.hY = zeros(max(G.nslot_c, 1), neqs)
 
     # ---- the orphan scatter (plan.lx): the same exchange the host ncf_orphan_scatter! runs

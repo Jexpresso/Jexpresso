@@ -1,5 +1,7 @@
 Base.@kwdef mutable struct St_LargeScaleTendencies{T <: AbstractFloat, backend, VT}
-    dims1::Any   # array size: a field, not a type parameter, so the type does not change with the mesh
+
+    # array shapes (fields, not type parameters: see the top of src/kernel/globalStructs.jl)
+    dims1
 
     # WIP
 
@@ -18,7 +20,7 @@ function allocate_LargeScaleTendencies(npoin, mesh, inputs, T, backend; lLST=fal
     end
 
     VT  = typeof(KernelAbstractions.zeros(backend, T, dims1))
-    LST = St_LargeScaleTendencies{T, backend, VT}(dims1 = dims1)
+    LST = St_LargeScaleTendencies{T, backend, VT}(; dims1)
     if (lLST)
         read_large_scale!(backend, inputs[:LST_files], LST, mesh)
     end

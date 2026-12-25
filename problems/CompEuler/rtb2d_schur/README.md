@@ -70,7 +70,7 @@ Rebuild either, or a variant, with
 julia --project=. problems/CompEuler/rtb2d_schur/generate_mesh.jl [nx ny nz]
 ```
 
-which drives the gmsh SDK GridapGmsh already ships — no `gmsh` on PATH needed.
+The script uses the Gmsh SDK bundled with `gmsh_jll`.
 Keep `ny = 1` and `nz = 4·nx`.
 
 ## Running it

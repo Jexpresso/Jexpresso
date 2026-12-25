@@ -300,3 +300,7 @@ function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, T
 
     return q
 end
+
+function user_sphere_adapt_flags!(flags, mesh, q, inputs, t)
+    return sphere_depth_range_flags!(flags, mesh, q, inputs, inputs[:galewsky_gravity])
+end

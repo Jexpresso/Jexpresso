@@ -1,33 +1,9 @@
 #!/usr/bin/env julia
-#
-# generate_mesh.jl -- build rtb3d_dsgs_10x1x10.msh from the .geo beside it,
-#                     using the gmsh SDK that GridapGmsh already ships.
-#
+# Generate the mesh with the Gmsh SDK bundled by gmsh_jll.
 #   julia --project=. problems/CompEuler/rtb3d_dsgs/generate_mesh.jl [nx ny nz]
-#
-# WHY THIS EXISTS RATHER THAN "just run gmsh"
-# -------------------------------------------
-# `gmsh` is often not on PATH even on a machine that can run Jexpresso. It does
-# not have to be: GridapGmsh is already a dependency and it ships the SDK with
-# its Julia API, so the mesher is present in any environment where the code
-# runs at all. This drives that one.
-#
-# It writes format 4.1, which is what every other .msh in problems/ is and what
-# `tools/inspect_msh.jl` and `tools/reorder_msh_columns.jl` parse.
-#
-# THE DEFAULT MESH IS COMMITTED. This case's mesh is 18 KB, so unlike
-# rtb3d_schur's it lives in the repository and this script is only needed to
-# make a VARIANT:
-#
-#   julia --project=. problems/CompEuler/rtb3d_dsgs/generate_mesh.jl 20 1 20
-#
-# then point DBG_MESH at the result. KEEP nelemy = 1 AND ny_extent EQUAL TO ONE
-# ELEMENT: the y direction is a dummy one and the .geo header explains what a
-# wide dummy direction does to the LES filter width. Refining x and z means
-# editing ymax in the .geo to match the new dx, which is why that is not
-# something this script does silently.
-#
-using GridapGmsh: gmsh
+
+import gmsh_jll
+include(gmsh_jll.gmsh_api)
 
 #
 # SIZE. With no arguments this builds the 20 x 20 x 80 the deck defaults to.

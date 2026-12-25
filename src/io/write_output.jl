@@ -555,6 +555,9 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
             vtkf["schlieren",          VTKPointData()] = @view(schlieren[1:npoin, 2])
         end
 
+        # immersed boundary (:libm): signed distance and node type
+        ibm_vtk_fields!(vtkf, npoin)
+
         vtkf
     end
 

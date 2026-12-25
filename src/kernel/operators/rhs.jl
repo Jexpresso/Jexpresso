@@ -1149,6 +1149,11 @@ function _build_rhs!(RHS, u, params, time)
         @timeit_debug JEXPRESSO_TIMER "uaux2u" uaux2u!(u, params.uaux, params.neqs, params.mesh.npoin)
     end
 
+    # immersed boundary: the wall treatment of the state, after the Dirichlet values
+    # (immersed_boundary.jl)
+    params.ibm === nothing || ibm_apply_state!(u, params.uaux, params.qp.qe, params.ibm,
+                                               Int(npoin), params.SOL_VARS_TYPE == PERT())
+
      
     lwb = get(params.inputs, :lwell_balanced, false)::Bool
     lwb && _well_balanced_reference!(u, params, lsource, SD)
@@ -1337,6 +1342,8 @@ function _build_rhs!(RHS, u, params, time)
                                        params.ω, neqs, params.inputs, AD, SD) 
 
     @timeit_debug JEXPRESSO_TIMER "DSS_global_RHS" DSS_global_RHS!(@view(params.RHS[:,:]), params.g_dss_cache, params.neqs)
+    # immersed boundary: the same treatment on the assembled tendency
+    params.ibm === nothing || ibm_apply_rhs!(params.RHS, params.ibm)
     
     #if (rem(time, Δt) == 0 && time > 0.0)
     if (time > 0.0)

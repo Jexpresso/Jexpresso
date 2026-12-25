@@ -5395,7 +5395,17 @@ function fill_coords_from_xyz!(mesh)
     return mesh
 end
 
-function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
+function _transfer_amr_state(u, mesh, old, plan, interp, project)
+    isnothing(u) && return nothing
+    if plan isa JeTransferPlan
+        return _je_transfer_elements(u, mesh, old, plan, interp, project)
+    end
+    q = zeros(TFloat, mesh.npoin, size(u, 2))
+    p8est_transfer_q!(q, u, old.ad_lvl, mesh.ad_lvl, mesh, old, plan, interp, project, mesh.SD)
+    return q
+end
+
+function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...; defer_transfer=false)
     
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
@@ -5460,17 +5470,10 @@ function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
             uaux    = args[end]
             project = args[end-1]
             interp  = args[end-2]
-            uaux_refined = nothing
-            if !isnothing(uaux)
-                uaux_refined = KernelAbstractions.zeros(CPU(),  TFloat, (mesh_tmp.npoin, size(uaux, 2)))
-                if !get(inputs, :lrestart_amr, false)
-                    if n2o_ele_map_tmp isa JeTransferPlan
-                        jegeom_transfer_q!(uaux_refined, uaux, mesh_tmp, omesh,
-                                           n2o_ele_map_tmp, interp, project, mesh_tmp.SD)
-                    else
-                        p8est_transfer_q!(uaux_refined, uaux, omesh.ad_lvl, mesh_tmp.ad_lvl, mesh_tmp, omesh, n2o_ele_map_tmp, interp, project, mesh_tmp.SD)
-                    end
-                end
+            uaux_refined = if get(inputs, :lrestart_amr, false) && !isnothing(uaux)
+                zeros(TFloat, mesh_tmp.npoin, size(uaux, 2))
+            else
+                _transfer_amr_state(uaux, mesh_tmp, omesh, n2o_ele_map_tmp, interp, project)
             end
 
             # If any periodic boundaries are non-conforming, mark the coarser-side
@@ -5495,18 +5498,8 @@ function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
                 partitioned_model_tmp, n2o_ele_map_tmp = mod_mesh_read_gmsh!(
                     mesh_tmp, inputs, nparts, distribute,
                     peri_conform_flags, partitioned_model_tmp, mesh_prev, interp, project, uaux_prev)
-                if !isnothing(uaux_refined)
-                    uaux_refined = KernelAbstractions.zeros(CPU(), TFloat, (mesh_tmp.npoin, size(uaux_prev, 2)))
-                    if n2o_ele_map_tmp isa JeTransferPlan
-                        jegeom_transfer_q!(uaux_refined, uaux_prev, mesh_tmp, mesh_prev,
-                                           n2o_ele_map_tmp, interp, project, mesh_tmp.SD)
-                    else
-                        p8est_transfer_q!(uaux_refined, uaux_prev,
-                                          mesh_prev.ad_lvl, mesh_tmp.ad_lvl,
-                                          mesh_tmp, mesh_prev,
-                                          n2o_ele_map_tmp, interp, project, mesh_tmp.SD)
-                    end
-                end
+                uaux_refined = _transfer_amr_state(uaux_prev, mesh_tmp, mesh_prev,
+                                                   n2o_ele_map_tmp, interp, project)
                 total_peri_ncf = MPI.Allreduce(length(mesh_tmp.periodic_ncf_parent_gels), MPI.SUM, comm)
             end
 
@@ -5588,6 +5581,9 @@ function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
     if isnothing(adapt_flags)
         return mesh, partitioned_model
     else
+        if !defer_transfer && uaux_new isa JeTransferredElements
+            uaux_new = _je_mesh_transfer(uaux_new, mesh, inputs)
+        end
         return mesh, partitioned_model, uaux_new
     end
         

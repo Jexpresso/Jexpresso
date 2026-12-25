@@ -3,7 +3,7 @@
 using Test
 using MPI, WriteVTK
 using Jexpresso: _amr_piece_files, _amr_piece_layout, _amr_local_fields, _vtu_connectivity
-using Jexpresso: _je_sync_transfer_gips!
+using Jexpresso: JeTransferredElements, _je_assemble_transfer, NSD_2D
 using Jexpresso: _initial_time_window, build_tspan, read_vtu_point_data, read_vtu_cell_data
 
 module PeriodicAdvDiff
@@ -112,12 +112,28 @@ end
     end
 end
 
-@testset "AMR transfer at coincident nodes" begin
-    # A coarse and a fine element may have separate copies even on one rank.
-    mesh = (; npoin=4, x=[1., 2., nextfloat(1.), 1.], y=zeros(4), z=zeros(4))
-    q = [1. 10.; 2. 20.; 3. 30.; 4. 40.]
-    _je_sync_transfer_gips!(q, mesh, [6, 8, 7, 5], size(q, 2))
-    @test q == [3. 30.; 2. 20.; 3. 30.; 3. 30.]
+@testset "AMR transfer at shared and coincident nodes" begin
+    # Node 1 is shared, 2 coincides with 1, and 3 is a periodic copy of 2.
+    comm = MPI.COMM_WORLD
+    rank = MPI.Comm_rank(comm)
+    mesh = (; SD=NSD_2D(), npoin=7, x=[1., nextfloat(1.), 2., 3., 4., 5., 6.],
+            y=zeros(7), z=zeros(7), ip2gip=[1,2,2,4,5,6,7], gip2owner=zeros(Int,7),
+            connijk=reshape([1,1,2,3,4,5,6,7], 2,2,2,1))
+    vals = ones(4, 2, 2)
+    vals[:, 1, :] .= [1. 3.; 5. 7.; 9. 11.; 13. 15.] .+ rank
+    weights = [1. 2.; 3. 4.; 1. 1.; 2. 2.]
+    q = _je_assemble_transfer(JeTransferredElements(vals, [1,2]), mesh, weights)
+    avg_rank = (MPI.Comm_size(comm) - 1) / 2
+    @test q[:, 1] ≈ [5., 5., 5., 9., 11., 13., 15.] .+ avg_rank
+    @test all(isone, q[:, 2])
+    rev = JeTransferredElements(reverse(vals; dims=3), [2,1])
+    @test _je_assemble_transfer(rev, mesh, weights) == q
+    flipped = (; mesh..., connijk=reverse(mesh.connijk; dims=1))
+    @test _je_assemble_transfer(JeTransferredElements(vals, [2,1]), flipped,
+                                reverse(weights; dims=2)) == q
+    before = sum(weights .* vals[:, 1, :])
+    after = sum(weights .* reshape(q[vec(mesh.connijk), 1], 2, 4)')
+    @test MPI.Allreduce(after - before, +, comm) ≈ 0.0 atol=1e-12
 end
 
 # File order follows global leaves. Expand each subcell in VTK corner order

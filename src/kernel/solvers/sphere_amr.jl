@@ -204,8 +204,11 @@ function _sphere_adapt(mesh, model, met, sp, q, opts, nparts, distribute, interp
     hist === nothing || (fields = hcat(fields, hist.qnm1, hist.qnm2))
     old_mass = first(sphere_diagnostics(q.qn, mesh, met))
     next, _, mapped = mod_mesh_mesh_driver(opts, nparts, distribute, flags, model, mesh,
-                                           interp, proj, fields)
+                                           interp, proj, fields; defer_transfer=true)
     metrics = build_sphere_metrics(next, opts; verbose=false)
+    if mapped isa JeTransferredElements
+        mapped = _je_shell_transfer(mapped, next, metrics)
+    end
     if get(opts, :lcheck_grid, true)
         ok = check_sphere_metrics(next, metrics; verbose=false,
                                   reference_area=get(opts, :sphere_area, nothing))

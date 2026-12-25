@@ -200,7 +200,7 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
                                for i in 1:mesh.nelem]
         end
     else
-        mesh, partitioned_model, uaux_new = mod_mesh_mesh_driver(inputs, nparts, distribute, args...)
+        mesh, partitioned_model, uaux_new = mod_mesh_mesh_driver(inputs, nparts, distribute, args...; defer_transfer=true)
         _amrt!("sem_setup: mesh driver (p4est adapt, mesh build, interpolation)")
     end
     #
@@ -603,6 +603,9 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
         return (; QT, CL, AD, SOL_VARS_TYPE, volume_flux, mesh, metrics, basis, ξ, ω, matrix, fx, fy, fy_lag, fz, phys_grid, atmos_data,
                 connijk_original, poin_in_bdy_face_original, x_original, y_original, z_original, interp, project, nparts, distribute), partitioned_model
     else
+        if uaux_new isa JeTransferredElements
+            uaux_new = _je_sem_transfer(uaux_new, mesh, matrix.Me, AD)
+        end
         return (; QT, CL, AD, SOL_VARS_TYPE, volume_flux, mesh, metrics, basis, ξ, ω, matrix, fx, fy, fy_lag, fz, phys_grid, atmos_data,
                 connijk_original, poin_in_bdy_face_original, x_original, y_original, z_original, interp, project, nparts, distribute), partitioned_model, uaux_new
     end

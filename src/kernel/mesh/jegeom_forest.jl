@@ -897,185 +897,125 @@ function _je_add_1d_buf!(q_el, q_buf, b, M, halves, ngl, nf, qx, qxy, ::NSD_3D)
     return nothing
 end
 
-function _je_unpack_el!(q_dst, wcell, wg, mesh, k, block, ngl, nf, ::NSD_2D)
-    conn = mesh.connijk
-    @inbounds for j = 1:ngl, i = 1:ngl
-        l = i + (j - 1) * ngl
-        ip = conn[k, i, j]
-        wcell[ip] = wg
-        for f = 1:nf
-            q_dst[ip, f] = block[l, f]
-        end
-    end
-    return nothing
-end
-
-function _je_unpack_el!(q_dst, wcell, wg, mesh, k, block, ngl, nf, ::NSD_3D)
-    conn = mesh.connijk
-    nx = ngl
-    @inbounds for k3 = 1:ngl, j = 1:ngl, i = 1:ngl
-        l = i + (j - 1) * nx + (k3 - 1) * nx * nx
-        ip = conn[k, i, j, k3]
-        wcell[ip] = wg
-        for f = 1:nf
-            q_dst[ip, f] = block[l, f]
-        end
-    end
-    return nothing
-end
-
-@inline function _je_mix_u64(x::UInt64)
-    x += 0x9e3779b97f4a7c15
-    x = (x ⊻ (x >> 30)) * 0xbf58476d1ce4e5b9
-    x = (x ⊻ (x >> 27)) * 0x94d049bb133111eb
-    return x ⊻ (x >> 31)
-end
-
-@inline function _je_key_bucket(k::NTuple{3,Int64}, np::Int)
-    h = UInt64(0x123456789abcdef)
-    for v in k
-        h = _je_mix_u64(h ⊻ _je_mix_u64(reinterpret(UInt64, v)))
-    end
-    return Int(h % UInt64(np))
-end
-
-@inline function _je_coord_key(x::Float64, y::Float64, z::Float64, inv::Float64)
+@inline function _je_coord_key(x, y, z, inv)
     return (round(Int64, x * inv), round(Int64, y * inv), round(Int64, z * inv))
 end
 
-# Make shared nodes consistent after unpacking: each physical node copy takes
-# the value written by the highest global cell index, matching serial unpack.
-function _je_sync_transfer_gips!(q_dst, mesh, wcell, nf::Int)
+# Preserve element values across repartitioning until the destination mass is available.
+struct JeTransferredElements
+    values::Array{Float64,3}   # local node, field, receive slot
+    slot::Vector{Int}          # destination cell -> receive slot
+end
+
+function _je_transfer_assembler(mesh, keys, a)
+    # JeGeom numbers distinct local keys. DSS also handles repeated local indices.
+    slots = Dict{eltype(keys),Int}()
+    ids = [get!(slots, k, length(slots) + 1) for k in keys]
+    distinct = Vector{eltype(keys)}(undef, length(slots))
+    for (k, i) in slots
+        distinct[i] = k
+    end
+    gid, owner, _ = JeGeom.number_keys(distinct, get_mpi_comm())
+    return setup_assembler(mesh.SD, a, gid[ids], owner[ids])
+end
+
+function _je_sync_transfer_gips!(sums, mesh)
     comm = get_mpi_comm()
-    np = MPI.Comm_size(comm)
-    npoin = Int(mesh.npoin)
-    x = mesh.x; y = mesh.y; z = mesh.z
-    maxc = 0.0
-    for ip = 1:npoin
-        maxc = max(maxc, abs(Float64(x[ip])), abs(Float64(y[ip])),
-                   abs(Float64(z[ip])))
+    # Coarse and fine copies can have different GIDs. Periodic copies share a
+    # GID but have different coordinates. Close both equivalences before DSS.
+    x, y, z = mesh.x, mesh.y, mesh.z
+    scale = 1.0
+    for ip in 1:mesh.npoin
+        scale = max(scale, abs(x[ip]), abs(y[ip]), abs(z[ip]))
     end
-    maxc = MPI.Allreduce(maxc, MPI.MAX, comm)
-    inv_tol = 1.0 / (1e-10 * max(1.0, maxc))
-    rep = Dict{NTuple{3,Int64},Int}()
-    for ip = 1:npoin
-        k = _je_coord_key(Float64(x[ip]), Float64(y[ip]), Float64(z[ip]), inv_tol)
-        old = get(rep, k, 0)
-        if old == 0 || wcell[ip] > wcell[old]
-            rep[k] = ip
+    inv_tol = 1.0 / (1e-10 * MPI.Allreduce(scale, MPI.MAX, comm))
+    keys = [_je_coord_key(x[ip], y[ip], z[ip], inv_tol) for ip in 1:mesh.npoin]
+    labels = copy(mesh.ip2gip)
+    physical = _je_transfer_assembler(mesh, keys, labels)
+    assemble_mpi!(labels, physical; operator=min)
+    if MPI.Allreduce(labels != mesh.ip2gip, MPI.LOR, comm)
+        periodic = setup_assembler(mesh.SD, labels, mesh.ip2gip, mesh.gip2owner)
+        prev = similar(labels)
+        while true
+            copyto!(prev, labels)
+            assemble_mpi!(labels, periodic; operator=min)
+            MPI.Allreduce(labels == prev, MPI.LAND, comm) && break
+            assemble_mpi!(labels, physical; operator=min)
         end
+        cache = _je_transfer_assembler(mesh, [(Int64(g),) for g in labels], sums)
+    else
+        cache = setup_assembler(mesh.SD, sums, mesh.ip2gip, mesh.gip2owner)
     end
-    ns = length(rep)
-    keys = Vector{NTuple{3,Int64}}(undef, ns)
-    reps = Vector{Int}(undef, ns)
-    prios = Vector{Int64}(undef, ns)
-    slot_of_key = Dict{NTuple{3,Int64},Int}()
-    j = 0
-    for (k, ip) in rep
-        j += 1
-        keys[j] = k
-        reps[j] = ip
-        prios[j] = wcell[ip]
-        slot_of_key[k] = j
-    end
-    groups = [Int[] for _ = 1:np]
-    for s = 1:ns
-        o = _je_key_bucket(keys[s], np)
-        push!(groups[o + 1], s)
-    end
-    send_slots = Int[]
-    sc = Vector{Int32}(undef, np)
-    for o = 1:np
-        append!(send_slots, groups[o])
-        sc[o] = Int32(length(groups[o]))
-    end
-    m = length(send_slots)
-    send_qx = Vector{Int64}(undef, m)
-    send_qy = Vector{Int64}(undef, m)
-    send_qz = Vector{Int64}(undef, m)
-    send_prio = Vector{Int64}(undef, m)
-    send_vals = Vector{Float64}(undef, m * nf)
-    for (k, s) in enumerate(send_slots)
-        key = keys[s]
-        send_qx[k] = key[1]
-        send_qy[k] = key[2]
-        send_qz[k] = key[3]
-        send_prio[k] = prios[s]
-        ip = reps[s]
-        base = (k - 1) * nf
-        for f = 1:nf
-            send_vals[base + f] = Float64(q_dst[ip, f])
-        end
-    end
-    rc = MPI.Alltoall(MPI.UBuffer(sc, 1), comm)
-    nr = sum(Int.(rc))
-    recv_qx = Vector{Int64}(undef, nr)
-    recv_qy = Vector{Int64}(undef, nr)
-    recv_qz = Vector{Int64}(undef, nr)
-    recv_prio = Vector{Int64}(undef, nr)
-    MPI.Alltoallv!(MPI.VBuffer(send_qx, sc), MPI.VBuffer(recv_qx, rc), comm)
-    MPI.Alltoallv!(MPI.VBuffer(send_qy, sc), MPI.VBuffer(recv_qy, rc), comm)
-    MPI.Alltoallv!(MPI.VBuffer(send_qz, sc), MPI.VBuffer(recv_qz, rc), comm)
-    MPI.Alltoallv!(MPI.VBuffer(send_prio, sc), MPI.VBuffer(recv_prio, rc), comm)
-    rcf = Int32[rc[o] * nf for o = 1:np]
-    scf = Int32[sc[o] * nf for o = 1:np]
-    recv_vals = Vector{Float64}(undef, nr * nf)
-    MPI.Alltoallv!(MPI.VBuffer(send_vals, scf), MPI.VBuffer(recv_vals, rcf), comm)
-    best_slot = Dict{NTuple{3,Int64},Int}()
-    best_prio = Int64[]
-    best_val = Vector{Float64}[]
-    for k = 1:nr
-        key = (recv_qx[k], recv_qy[k], recv_qz[k])
-        s = get(best_slot, key, 0)
-        base = (k - 1) * nf
-        if s == 0
-            push!(best_slot, key => length(best_prio) + 1)
-            push!(best_prio, recv_prio[k])
-            push!(best_val, recv_vals[base + 1 : base + nf])
-        elseif recv_prio[k] > best_prio[s]
-            best_prio[s] = recv_prio[k]
-            best_val[s] .= @view recv_vals[base + 1 : base + nf]
-        end
-    end
-    back_vals = Vector{Float64}(undef, nr * nf)
-    for k = 1:nr
-        key = (recv_qx[k], recv_qy[k], recv_qz[k])
-        s = best_slot[key]
-        base = (k - 1) * nf
-        for f = 1:nf
-            back_vals[base + f] = best_val[s][f]
-        end
-    end
-    recv_back = Vector{Float64}(undef, m * nf)
-    MPI.Alltoallv!(MPI.VBuffer(back_vals, rcf), MPI.VBuffer(recv_back, scf), comm)
-    chosen_vals = Matrix{Float64}(undef, ns, nf)
-    for (k, s) in enumerate(send_slots)
-        base = (k - 1) * nf
-        for f = 1:nf
-            chosen_vals[s, f] = recv_back[base + f]
-        end
-    end
-    for ip = 1:npoin
-        key = _je_coord_key(Float64(x[ip]), Float64(y[ip]), Float64(z[ip]), inv_tol)
-        s = slot_of_key[key]
-        for f = 1:nf
-            q_dst[ip, f] = chosen_vals[s, f]
-        end
-    end
+    DSS_global_RHS!(sums, cache, size(sums, 2))
     return nothing
 end
 
-"""
-    jegeom_transfer_q!(q_dst, q_src, mesh_dst, mesh_src, plan, interp, project, SD)
+function _je_assemble_transfer(cells::JeTransferredElements, mesh, weights; continuous=true)
+    npt, nf, nel = size(cells.values)
+    conn = reshape(mesh.connijk, nel, npt)
+    size(weights) == (npt, nel) || throw(DimensionMismatch("AMR element weights"))
+    # Sum the mass and all mass-weighted fields in the same exchange.
+    sums = zeros(Float64, mesh.npoin, nf + 1)
+    for e in 1:nel
+        slot = cells.slot[e]
+        for l in 1:npt
+            ip = conn[e, l]
+            w = weights[l, e]
+            sums[ip, end] += w
+            for f in 1:nf
+                sums[ip, f] += w * cells.values[l, f, slot]
+            end
+        end
+    end
+    continuous && _je_sync_transfer_gips!(sums, mesh)
+    q = Matrix{TFloat}(undef, mesh.npoin, nf)
+    for ip in axes(q, 1)
+        w = sums[ip, end]
+        isfinite(w) && w > 0 || error("Invalid AMR nodal mass $w at point $ip")
+        for f in 1:nf
+            q[ip, f] = sums[ip, f] / w
+        end
+    end
+    return q
+end
 
-Transfer the state from the old local mesh to the new local mesh. Refined and
-coarsened cells are transferred locally first; the result is then migrated to
-the rank that owns the cell after the p4est partition.
-"""
-function jegeom_transfer_q!(q_dst, q_src, mesh_dst, mesh_src,
-                            plan::JeTransferPlan, interp, project, SD)
+# Direct mesh-driver calls have no SEM matrix. Use the same nodal quadrature.
+function _je_mesh_transfer(cells, mesh, inputs)
+    n = Int(mesh.ngl)
+    if get(inputs, :lspherical_shell, false)
+        met = build_sphere_metrics(mesh, inputs; verbose=false)
+        return _je_shell_transfer(cells, mesh, met)
+    end
+    sd = mesh.SD
+    rule = basis_structs_ξ_ω!(inputs[:interpolation_nodes], n - 1, CPU())
+    basis = build_Interpolation_basis!(LagrangeBasis(), rule.ξ, rule.ξ, TFloat, CPU())
+    nb = sd isa NSD_2D ? mesh.nedges_bdy : mesh.nfaces_bdy
+    met = allocate_metrics(sd, mesh.nelem, nb, n - 1, TFloat, CPU())
+    build_metric_terms!(met, mesh, basis, n - 1, n - 1, rule.ξ, rule.ω, TFloat, COVAR(), sd)
+    npt = size(cells.values, 1)
+    Me = zeros(TFloat, npt, npt, mesh.nelem)
+    build_mass_matrix!(Me, sd, Inexact(), basis.ψ, rule.ω, mesh.nelem, met.Je, mesh.Δx, n-1, n-1, TFloat)
+    return _je_sem_transfer(cells, mesh, Me, inputs[:AD])
+end
+
+function _je_sem_transfer(cells, mesh, Me, AD)
+    # Collocated SEM uses the diagonal of the element mass before hanging-node DSS.
+    npt = size(cells.values, 1)
+    diag = @view reshape(Me, npt^2, mesh.nelem)[1:npt+1:end, :]
+    weights = Me isa Array ? diag : Array(diag)
+    return _je_assemble_transfer(cells, mesh, weights; continuous=!(AD isa DiscGal))
+end
+
+function _je_shell_transfer(cells, mesh, met)
+    w = kron(met.ω, met.ω)
+    weights = w .* transpose(reshape(met.Je, mesh.nelem, length(w)))
+    return _je_assemble_transfer(cells, mesh, weights)
+end
+
+function _je_transfer_elements(q_src, mesh_dst, mesh_src, plan::JeTransferPlan, interp, project)
+    SD = mesh_dst.SD
     ngl = Int(mesh_dst.ngl)
-    nf = size(q_dst, 2)
+    nf = size(q_src isa JeTransferredElements ? q_src.values : q_src, 2)
     Dval = SD isa NSD_2D ? Val(2) : Val(3)
     npt = SD isa NSD_2D ? ngl * ngl : ngl * ngl * ngl
     comm = get_mpi_comm()
@@ -1094,7 +1034,14 @@ function jegeom_transfer_q!(q_dst, q_src, mesh_dst, mesh_src,
     end
     q_buf = Matrix{Float64}(undef, length(buf_keys) * npt, nf)
     for (b, key) in enumerate(buf_keys)
-        _je_pack_element_buf!(q_buf, b, q_src, mesh_src, old_idx[key], ngl, nf, SD)
+        e = old_idx[key]
+        if q_src isa JeTransferredElements
+            # An intermediate periodic refinement has no nodal mass yet.
+            rows = (b-1)*npt+1:b*npt
+            @views q_buf[rows, :] .= q_src.values[:, :, q_src.slot[e]]
+        else
+            _je_pack_element_buf!(q_buf, b, q_src, mesh_src, e, ngl, nf, SD)
+        end
     end
 
     nmid = length(plan.mid_keys)
@@ -1158,24 +1105,15 @@ function jegeom_transfer_q!(q_dst, q_src, mesh_dst, mesh_src,
     MPI.Alltoallv!(MPI.VBuffer(send_dflat, send_dcounts),
                    MPI.VBuffer(recv_dflat, recv_dcounts), comm)
 
-    lcells = Vector{Int}(undef, nrecv)
-    for j = 1:nrecv
+    nrecv == mesh_dst.nelem || error("JeForest transfer: incomplete destination partition")
+    slot = zeros(Int, nrecv)
+    for j in 1:nrecv
         lc = Int(recv_gidx[j] - plan.dst_base) + 1
-        (1 <= lc <= mesh_dst.nelem) ||
-            error("JeForest transfer: received cell index $(recv_gidx[j]) outside local range")
-        lcells[j] = lc
+        1 <= lc <= nrecv || error("JeForest transfer: received cell outside local range")
+        iszero(slot[lc]) || error("JeForest transfer: duplicate destination cell $lc")
+        slot[lc] = j
     end
-    ord = sortperm(lcells)
-    block = Matrix{Float64}(undef, npt, nf)
-    wcell = zeros(Int64, Int(mesh_dst.npoin))
-    for j in ord
-        off = (j - 1) * npt * nf
-        copyto!(block, 1, recv_dflat, off + 1, npt * nf)
-        wg = Int64(plan.dst_base) + Int64(lcells[j])
-        _je_unpack_el!(q_dst, wcell, wg, mesh_dst, lcells[j], block, ngl, nf, SD)
-    end
-    _je_sync_transfer_gips!(q_dst, mesh_dst, wcell, nf)
-    return nothing
+    return JeTransferredElements(reshape(recv_dflat, npt, nf, nrecv), slot)
 end
 
 # Fill gip2owner for a distributed JeGeom forest mesh from the entity owners

@@ -86,6 +86,26 @@ end
 # handed params. Rebuilt with params, so it follows the mesh through AMR.
 const _IBM_OUT = Ref{Any}(nothing)
 
+# :ibm_no_diffusion_in_body. Only the momentum is penalized, so the gas stored inside the
+# body keeps exchanging mass and energy with the flow through the artificial (DynSGS)
+# diffusion, which acts across the surface: the body conducts from its front to its base.
+# With the option, viscous_rhs_el! (2D) zeroes the DynSGS coefficient in the listed
+# elements:
+#   :inside    the elements whose nodes are ALL in the body (the cut elements keep their
+#              shock capturing)
+#   :touching  (or true) every element with a node in the body
+# Empty unless the option is on.
+const _IBM_NODIFF_EL = Ref{Vector{Int}}(Int[])
+
+function ibm_zero_dsgs_in_body!(μ_dsgs)
+    @inbounds for e in _IBM_NODIFF_EL[]
+        for ieq in axes(μ_dsgs, 2)
+            μ_dsgs[e, ieq] = zero(eltype(μ_dsgs))
+        end
+    end
+    return nothing
+end
+
 #----------------------------------------------------------------------------------------------
 # Geometry: signed distance and outward normal
 #----------------------------------------------------------------------------------------------
@@ -204,6 +224,7 @@ end
 function build_ibm(mesh, inputs, neqs, Δt, backend, AD; rank = 0)
 
     _IBM_OUT[] = nothing
+    _IBM_NODIFF_EL[] = Int[]
     get(inputs, :libm, false) == true || return nothing
 
     mesh.SD == NSD_2D() || error(" :libm => true is implemented for 2D only.")
@@ -237,6 +258,20 @@ function build_ibm(mesh, inputs, neqs, Δt, backend, AD; rank = 0)
     nband + nsol > 0 ||
         println_rank(" # WARNING immersed boundary: no node is inside :ibm_geometry. The body is not seen by this grid.";
                      msg_rank = rank, suppress = mesh.msg_suppress)
+
+    nodiff = get(inputs, :ibm_no_diffusion_in_body, false)
+    if nodiff == true || nodiff === :touching || nodiff === :inside
+        els  = Int[]
+        ngl  = Int(mesh.ngl)
+        pick = nodiff === :inside ? all : any
+        for e = 1:Int(mesh.nelem)
+            pick(ibm.φ[mesh.connijk[e, i, j, 1]] <= 0 for i = 1:ngl, j = 1:ngl) && push!(els, e)
+        end
+        _IBM_NODIFF_EL[] = els
+        nels = MPI.Allreduce(length(els), MPI.SUM, comm)
+        println_rank(" # Immersed boundary :ibm_no_diffusion_in_body => $(repr(nodiff)): DynSGS coefficient zeroed in $(nels) elements";
+                     msg_rank = rank, suppress = mesh.msg_suppress)
+    end
 
     _IBM_OUT[] = ibm
     return ibm

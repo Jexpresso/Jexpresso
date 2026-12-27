@@ -2325,6 +2325,10 @@ function viscous_rhs_el!(u, params, connijk::Array{Int64,4}, qe::Matrix{Float64}
                                      Int(params.mesh.ngl), SD)
         end
 
+        # immersed boundary (:ibm_no_diffusion_in_body): no artificial diffusion in
+        # the listed elements of the body (immersed_boundary.jl)
+        isempty(_IBM_NODIFF_EL[]) || ibm_zero_dsgs_in_body!(params.μ_dsgs)
+
         # Step 3 — assemble the viscous RHS through the typed barrier.
         _viscous_rhs_el_2d_dsgs!(params.uaux, qe, params.uprimitive,
                                  params.rhs_diffξ_el, params.rhs_diffη_el,

@@ -11,7 +11,7 @@
 # The mesh file is generated from the .geo next to this deck:
 #
 #   gmsh -2 problems/CompEuler/shock_circle_ibm/cartesian_tunnel.geo \
-#        -o problems/CompEuler/shock_circle_ibm/cartesian_tunnel.msh
+#        -o problems/CompEuler/shock_circle_ibm/cartesian_tunnel_tall.msh
 #
 # FREE-STREAM CHECK: with :libm => false this deck is a uniform Mach-3 stream
 # in an empty tunnel, and the solution must stay the free stream to round-off.
@@ -36,7 +36,7 @@ function user_inputs()
         # Integration and quadrature properties
         #---------------------------------------------------------------------------
         :interpolation_nodes  => "lgl",
-        :nop                  => 4,               # polynomial order
+        :nop                  => 3,               # polynomial order
         #---------------------------------------------------------------------------
         # Physical parameters / constants: as CompEuler/shock_circle
         #---------------------------------------------------------------------------
@@ -44,6 +44,14 @@ function user_inputs()
         :lvisc                => true,
         :visc_model           => DSGS(),          # residual-based shock capturing
         :dsgs_sensor          => "legacy",
+        # Settings of CompEuler/ffs_step_M7 (its defaults; see that deck).
+        :dsgs_hold_steps      => 0,
+        :dsgs_Cmax            => 0.5,
+        :dsgs_Cmin            => 0.0,
+        :dsgs_norms           => "domain",
+        :lfilter              => true,
+        :mu_x                 => 0.005,
+        :mu_y                 => 0.005,
         :μ                    => [1.0, 4.0, 4.0, 4.0],
         :Pr                   => 0.1,
         #---------------------------------------------------------------------------
@@ -54,13 +62,14 @@ function user_inputs()
         :ibm_geometry         => (:circle, 1.0, 0.0, 0.2),   # (xc, yc, R)
         :ibm_eta              => 0.0,             # penalization time [s]; 0 = projection
         :ibm_eps              => 0.0,             # mask smoothing width [m]; 0 = sharp
-        :ibm_solid_depth      => -1.0,            # < 0: two node spacings
+        :ibm_solid_depth      => 0.01,            # thin slip band (< 0: two node spacings)
+        :ibm_no_diffusion_in_body => :inside,     # no DynSGS diffusion in elements fully in the body
         #---------------------------------------------------------------------------
         # Mesh: Cartesian, 60 x 40 elements, refined once at start-up
         #---------------------------------------------------------------------------
         :lread_gmsh           => true,
-        :gmsh_filename        => "./problems/CompEuler/shock_circle_ibm/cartesian_tunnel.msh",
-        :linitial_refine      => true,
+        :gmsh_filename        => "./problems/CompEuler/shock_circle_ibm/cartesian_tunnel_tall.msh",
+        :linitial_refine      => false,
         :init_refine_lvl      => 1,
         :ladapt               => false,
         #---------------------------------------------------------------------------

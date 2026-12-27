@@ -25,10 +25,8 @@
     
 """
 function user_bc_dirichlet!(q, coords, t::AbstractFloat, tag::String, qbdy::AbstractArray, nx, ny,qe,::TOTAL)
-    if tag == "boundary_edges"
-        qbdy[1] = 0.0
-    else
-        qbdy[1] = 0.0
-    end
-        
+    # Exact solution u = sin(x/2) exp(-x/2) cos(y) (see initialize.jl and
+    # user_source.jl), so the computed solution can be compared with qe.
+    x, y = coords[1], coords[2]
+    qbdy[1] = sin(x/2)*exp(-x/2)*cos(y)
 end

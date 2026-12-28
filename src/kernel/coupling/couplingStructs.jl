@@ -1,6 +1,3 @@
-using Gridap
-using GridapDistributed
-using PartitionedArrays
 using Base.Threads
 using Printf
 using JLD2
@@ -330,6 +327,7 @@ function _cache_fingerprint(inputs, nparts::Int)
     fp["__struct_schema__"]  = _struct_schema_signature()
     fp["__case_tag__"]       = _case_tag(inputs)
     fp["__nparts__"] = nparts
+    fp["__mesh_backend__"]   = "jegeom"
     for k in _CACHE_FINGERPRINT_KEYS
         if haskey(inputs, k)
             v = inputs[k]

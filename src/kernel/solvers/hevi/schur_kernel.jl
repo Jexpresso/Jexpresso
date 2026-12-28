@@ -422,7 +422,7 @@ function _schur_assemble_ref!(R, rel, nq::Int, params, op, vaux)
                                    mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
                                    params.q_el, params.q_el_pro, params.q_ghost_c,
                                    mesh.IPc_list, mesh.IPp_list, mesh.IPp_list_cg,
-                                   mesh.gip2ip, mesh.cgip_local, ngl - 1, params.interp)
+                                   mesh.gip2ip, mesh.cgip_local, ngl - 1, params.interp, mesh.ip_dup_next)
         lnc && _sst!(3, _t)
     end
     return R
@@ -561,7 +561,7 @@ function _schur_nc_project_fast!(W, nq::Int, params, op)
                             mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
                             params.q_el, params.q_el_pro, params.q_ghost_c,
                             mesh.IPc_list, mesh.IPp_list, mesh.IPp_list_cg,
-                            mesh.gip2ip, mesh.cgip_local, ngl - 1, params.interp)
+                            mesh.gip2ip, mesh.cgip_local, ngl - 1, params.interp, mesh.ip_dup_next)
         copyto!(@view(W[:, q]), @view(qt[:, q]))
     end
     return W
@@ -661,7 +661,7 @@ function _schur_ncmats_build(params)
                 child = Int(f[1]); lfid = Int(f[2]); h1 = Int(f[3]); h2 = Int(f[4])
                 IPc = @view(mesh.IPc_list_pg[:, idx]); IPp = nothing
             end
-            same(i) = pass == 1 ? IPc[i] == IPp[i] :
+            same(i) = pass == 1 ? mesh.ip2gip[IPc[i]] == mesh.ip2gip[IPp[i]] :
                       mesh.ip2gip[IPc[i]] == mesh.pgip_ghost[(idx - 1) * ngl2 + i]
             dup = @view((pass == 1 ? plan.skip : plan.skip_pg)[:, idx])
             fl = _nc_face_nodes(lfid, ngl)
@@ -756,7 +756,7 @@ function _schur_ncmats_build(params)
             end
         end
         for i = 1:ngl2
-            rows[Int(IPc[i])] = new[i]
+            _nc_assign_ip!(rows, Int(IPc[i]), new[i], mesh.ip_dup_next)
         end
     end
     Isg = Int[]; Jsg = Int[]; Vsg = TFloat[]
@@ -834,7 +834,7 @@ function _ncm_scatter!(t::AbstractVector, A::SchurNCMats, params)
     send_and_receive!(cache, A.bc)
     gip2ip = params.mesh.gip2ip
     @inbounds for (gip, v) in zip(params.mesh.cgip_local, cache.combined_recv_data)
-        t[gip2ip[gip]] = v
+        _nc_assign_gip!(t, gip, v, gip2ip, params.mesh.ip_dup_next)
     end
     ncf_orphan_scatter!(t, A.plan)         # hanging nodes no facet of this rank reaches
     return t
@@ -877,6 +877,7 @@ function _ncm_project!(W, nq::Int, A::SchurNCMats, params, dss_cache, vaux)
         _ncm_scatter!(t, A, params)
         copyto!(@view(W[:, q]), t)
     end
+    _nc_sync_ncf!(@view(W[:, 1:nq]), params.mesh)
     _sst!(13, _t)
     return W
 end
@@ -921,6 +922,7 @@ function _ncm_assemble!(R, rel, nq::Int, A::SchurNCMats, params, op, vaux)
         _ncm_scatter!(@view(R[:, q]), A, params)
         _sst!(3, _t)
     end
+    _nc_sync_ncf!(@view(R[:, 1:nq]), params.mesh)
     return R
 end
 
@@ -974,7 +976,7 @@ function _schur_ncmat_check(params, op)
                         mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
                         params.q_el, params.q_el_pro, params.q_ghost_c,
                         mesh.IPc_list, mesh.IPp_list, mesh.IPp_list_cg,
-                        mesh.gip2ip, mesh.cgip_local, ngl - 1, params.interp)
+                        mesh.gip2ip, mesh.cgip_local, ngl - 1, params.interp, mesh.ip_dup_next)
     _ncm_scatter!(t2, A, params)
     push!(out, @sprintf("scatter: matrices %.2e", rel(t2, t1)))
     rank == 0 && println(" # [ncmat check] rank-inconsistent input: ", join(out, "; "))

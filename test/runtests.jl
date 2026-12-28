@@ -56,6 +56,7 @@ isempty(problems) || error("test/ci_cases.jl is inconsistent with the " *
 # were not running. The per-case rows also carry per-case times, so a case
 # that has quietly grown to dominate the suite is visible.
 @testset verbose = true "Jexpresso CI suite" begin
+    length(CASES) == length(CI_CASES) && include("ci_amr.jl")
     if isempty(CASES)
         @warn "no CI cases selected — nothing to test"
     end

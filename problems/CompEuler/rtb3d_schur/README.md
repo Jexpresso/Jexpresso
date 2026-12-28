@@ -44,7 +44,7 @@ found the reduction most favourable.
 
 `rtb3d_20x20x80.msh` is committed. Rebuild it, or a variant, with
 `julia --project=. problems/CompEuler/rtb3d_schur/generate_mesh.jl [nx ny nz]`
-— it drives the gmsh SDK that GridapGmsh already ships, so no `gmsh` on PATH is
+— it drives the gmsh SDK that gmsh_jll already ships, so no `gmsh` on PATH is
 needed. `DBG_MESH=10x10x40` selects the smaller variant (same 4:1, 270,681
 points), which fits on one rank.
 

@@ -278,12 +278,12 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_2D, ::TOTAL;
     end
 
     if ladapt == true
-        DSS_nc_gather_rhs!(B, SD, params.QT, b, connijk, params.mesh.poin_in_edge,
-                           params.mesh.non_conforming_facets, params.mesh.cip, params.mesh.pip, params.mesh.lfid, params.mesh.half1, params.mesh.half2,
-                           params.mesh.non_conforming_facets_parents_ghost, params.mesh.cip_pg, params.mesh.lfid_pg, params.mesh.half1_pg, params.mesh.half2_pg,
-                           params.q_el, params.q_el_pro, params.L_1, params.L_2, params.q_ghost_p,
+        DSS_nc_gather_rhs!(B, SD, params.QT, b,
+                           params.mesh.non_conforming_facets,
+                           params.mesh.non_conforming_facets_parents_ghost, params.cache_ghost_p,
+                           params.q_el, params.q_el_pro, params.q_ghost_p,
                            params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPc_list_pg,
-                           params.mesh.ip2gip, params.mesh.gip2ip, params.mesh.pgip_ghost, params.mesh.pgip_owner, params.mesh.pgip_local,
+                           params.mesh.ip2gip, params.mesh.gip2ip, params.mesh.pgip_ghost, params.mesh.pgip_local,
                            ngl-1, neqs, params.interp)
         DSS_rhs!(B, b, connijk, nelem, ngl, neqs, SD, AD)
     end
@@ -581,16 +581,18 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_3D, ::PERT;
     DSS_global_RHS!(B, params.g_dss_cache, neqs)
     for ieq = 1:neqs
         divide_by_mass_matrix!(@view(B[:,ieq]), params.vaux, params.Minv, neqs, npoin, AD)
+        if ladapt == true
+            DSS_nc_scatter_rhs!(@view(B[:,ieq]), SD, QT,
+                                params.mesh.non_conforming_facets,
+                                params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
+                                params.q_el, params.q_el_pro, params.q_ghost_c,
+                                params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
+                                params.mesh.gip2ip, params.mesh.cgip_local,
+                                ngl-1, params.interp, params.mesh.ip_dup_next)
+        end
     end
     if ladapt == true
-        # all equations in one ghost exchange
-        DSS_nc_scatter_rhs_cols!(@view(B[:,1:neqs]), SD, QT,
-                                 params.mesh.non_conforming_facets,
-                                 params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
-                                 params.q_el_pro,
-                                 params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
-                                 params.mesh.gip2ip, params.mesh.cgip_local,
-                                 ngl-1, params.interp)
+        _nc_sync_ncf!(B, params.mesh)
     end
 
     @views uaux[:,1:neqs] .= B[:,1:neqs]
@@ -739,16 +741,18 @@ function filter!(u, params, t, uaux, connijk, Je, SD::NSD_3D, ::TOTAL;
     _fp && (FILT_PROF[6] += (time_ns() - _tA) * 1e-9); _tA = time_ns()
     for ieq = 1:neqs
         divide_by_mass_matrix!(@view(B[:,ieq]), params.vaux, params.Minv, neqs, npoin, AD)
+        if ladapt == true
+            DSS_nc_scatter_rhs!(@view(B[:,ieq]), SD, QT,
+                                params.mesh.non_conforming_facets,
+                                params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
+                                params.q_el, params.q_el_pro, params.q_ghost_c,
+                                params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
+                                params.mesh.gip2ip, params.mesh.cgip_local,
+                                ngl-1, params.interp, params.mesh.ip_dup_next)
+        end
     end
     if ladapt == true
-        # all equations in one ghost exchange
-        DSS_nc_scatter_rhs_cols!(@view(B[:,1:neqs]), SD, QT,
-                                 params.mesh.non_conforming_facets,
-                                 params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
-                                 params.q_el_pro,
-                                 params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
-                                 params.mesh.gip2ip, params.mesh.cgip_local,
-                                 ngl-1, params.interp)
+        _nc_sync_ncf!(B, params.mesh)
     end
 
     MZF !== nothing && audit_momentum_z_filter!(params, t, uaux, B, connijk, Je)

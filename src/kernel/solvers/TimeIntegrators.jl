@@ -247,7 +247,8 @@ function precompile_warmup_run!(inputs, params, u,
     #
     # Warming up past the hold costs a few steps of one extra solve and makes
     # the number the check reads the one the run will actually carry.
-    Δt_warmup    = Float32(inputs[:Δt])
+    ad_lvl_max = MPI.Allreduce(maximum(params.mesh.ad_lvl; init=0), MPI.MAX, comm)
+    Δt_warmup = Float32(inputs[:Δt] / amr_dt_divisor(inputs, ad_lvl_max))
     t0_warmup    = params.tspan[1]
     ldsgs_warmup = (params.VT == DSGS() || params.VT == DSGS_MHD() || params.VT == DSGS_SW()) &&
                    get(inputs, :lvisc, false) == true
@@ -377,7 +378,7 @@ restart_times(spec)         = flatten_times(spec)
 restart_due(t, period::Number, ::Nothing)       = period != 0.0 && rem(t, period) < 1e-3
 restart_due(t, _,              times::Vector{Float64}) = any(==(t), times)
 
-function time_loop!(inputs, params, u, args...)
+function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_amr])
 
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
@@ -434,7 +435,7 @@ function time_loop!(inputs, params, u, args...)
     rad_time           = inputs[:radiation_time_step]
     lnew_mesh    = true   
     lwrite_time  = (inputs[:outformat] == VTK()) && (rank == 0)
-    lwrite_init  = !(inputs[:lrestart] || inputs[:lrestart_vtk] || inputs[:lrestart_amr])
+    lwrite_init  = !(inputs[:lrestart] || inputs[:lrestart_vtk] || amr_restart)
 
     if (lwrite_time == true)
         pvd_path = joinpath(inputs[:output_dir], "simulation.pvd")
@@ -738,9 +739,6 @@ function time_loop!(inputs, params, u, args...)
             # forest is static, and p8est_save(...,0) stores the topology only, so writing it
             # at every dump costs almost nothing.
             if get(inputs, :lamr, false) || get(inputs, :lpreadapt, false)
-                # PERF: GridapP4est is lazy-loaded; ensure it's in
-                # scope before the p8est_save underlying this call.
-                _ensure_amr_loaded!()
                 write_p4est_checkpoint(inputs[:output_dir], idx, partitioned_model)
             end
         end
@@ -1177,7 +1175,7 @@ function time_loop!(inputs, params, u, args...)
             saved_outdir = inputs isa Dict ? inputs[:output_dir] : nothing
             inputs isa Dict && (inputs[:output_dir] = warm_outdir)
             t0_w = params.tspan[1]
-            Δt_w = Float32(inputs[:Δt])
+            Δt_w = Float32(dt)
             # PERF: build the warmup problem with `remake(prob, …)` so it
             # has the IDENTICAL Julia type as `prob` — same `tspan`
             # container type (Vector vs Tuple was the previous mismatch),

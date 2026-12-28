@@ -1201,7 +1201,7 @@ function _build_rhs!(RHS, u, params, time)
                                 params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
                                 params.q_el, params.q_el_pro, params.q_ghost_c,
                                 params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
-                                params.mesh.gip2ip, params.mesh.cgip_local, ngl-1, params.interp)
+                                params.mesh.gip2ip, params.mesh.cgip_local, ngl-1, params.interp, params.mesh.ip_dup_next)
         end
     end
     if !lncm && inputs[:ladapt] == true && AD != DiscGal() && SD == NSD_3D()
@@ -1211,7 +1211,10 @@ function _build_rhs!(RHS, u, params, time)
                                  params.mesh.non_conforming_facets_children_ghost, params.cache_ghost_c,
                                  params.q_el_pro,
                                  params.mesh.IPc_list, params.mesh.IPp_list, params.mesh.IPp_list_cg,
-                                 params.mesh.gip2ip, params.mesh.cgip_local, ngl-1, params.interp)
+                                 params.mesh.gip2ip, params.mesh.cgip_local, ngl-1, params.interp, params.mesh.ip_dup_next)
+    end
+    if inputs[:ladapt] == true && AD != DiscGal()
+        _nc_sync_ncf!(params.RHS, params.mesh)
     end
 end
 # end

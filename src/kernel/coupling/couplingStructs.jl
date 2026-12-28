@@ -281,7 +281,11 @@ const _CACHE_FINGERPRINT_KEYS = (
 # (laguerre_layer.jl), not from the edge's position along the face (which
 # collided for edges of different lengths); cached Laguerre matrices are
 # assembled on the old ids.
-const _CACHE_SCHEMA_VERSION = 9
+# v10: Laguerre layers (2D) — layer nodes and element orientation rebuilt
+# (build_laguerre_layer_2D), layer metrics taken from the node coordinates,
+# stiffness assembled from the full metrics; cached Laguerre meshes, metrics
+# and matrices are stale.
+const _CACHE_SCHEMA_VERSION = 10
 
 # Signature of the field sets of the structs that get serialized into the
 # caches (St_mesh in the mesh cache, St_metrics in the SEM cache).

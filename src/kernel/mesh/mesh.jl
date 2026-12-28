@@ -2463,156 +2463,26 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         if (n_semi_infg > 0) 
             mesh.lLaguerre = true
         end
-        # Global ids of the layer nodes from their base nodes' global ids
-        # (laguerre_layer.jl). Collective: on every rank, also on those
-        # without Laguerre edges.
-        if mesh.lLaguerre
-            lag_allb = laguerre_base_gids(mesh.ip2gip, laguerre_bases_2D(mesh), comm)
-        end
         # build mesh data structs for Laguerre semi-infinite elements
-        if (mesh.lLaguerre && n_semi_inf > 0)
-            mesh.gip2ip = KernelAbstractions.zeros(backend, TInt, mesh.gnpoin + length(lag_allb)*(mesh.ngr-1))
-            ip2gip_new = KernelAbstractions.zeros(backend, TInt, mesh.npoin + n_semi_inf*(mesh.ngl-1)*(mesh.ngr-1)+mesh.ngr-1)
-            ip2gip_new[1:mesh.npoin] .= mesh.ip2gip[:]
-            gr = basis_structs_ξ_ω!(LGR(), mesh.ngr-1,inputs[:laguerre_beta],backend) 
-            factorx = inputs[:xfac_laguerre]#0.1
-            factory = inputs[:yfac_laguerre]#0.025
-            mesh.connijk_lag = KernelAbstractions.zeros(backend, TInt, Int64(n_semi_inf), Int64(mesh.ngl), Int64(mesh.ngr),1)
-            bdy_normals = zeros(n_semi_inf, 2)
-            bdy_tangents = zeros(n_semi_inf, 2)
-            e_iter = 1
-            iter = mesh.npoin + 1
-            x_new = KernelAbstractions.zeros(backend, TFloat, mesh.npoin + n_semi_inf*(mesh.ngl-1)*(mesh.ngr-1)+mesh.ngr-1)
-            y_new = KernelAbstractions.zeros(backend, TFloat, mesh.npoin + n_semi_inf*(mesh.ngl-1)*(mesh.ngr-1)+mesh.ngr-1)
-            x_new[1:mesh.npoin] .= mesh.x[:]
-            y_new[1:mesh.npoin] .= mesh.y[:]
-            for iedge = 1:size(mesh.bdy_edge_type,1)
-                if (mesh.bdy_edge_type[iedge] == "Laguerre") 
-                    iel = mesh.bdy_edge_in_elem[iedge]
-                    #find tangent and normal vectors to the boundary
-                    ip = mesh.poin_in_bdy_edge[iedge,1]
-                    ip1 = mesh.poin_in_bdy_edge[iedge,2]
-                    #tangent vector 
-                    x = mesh.x[ip]
-                    x1 = mesh.x[ip1]
-                    y = mesh.y[ip]
-                    y1 = mesh.y[ip1]
-                    tan = [x-x1, y-y1]
-                    # deduce normal vector components
-                    if (tan[2] > 1e-7)
-                        x2 = 1.0
-                        y2 = -x2*tan[1]/tan[2]
-                    else
-                        y2 = 1.0
-                        x2 = -y2*tan[2]/tan[1]
-                    end
-                    nor = [x2,y2]
-                    # generate unit versions of tangent and normal vectors
-                    modu = sqrt(tan[1]^2+tan[2]^2)
-                    tan = tan * (1/modu)
-                    modu = sqrt(nor[1]^2+nor[2]^2)
-                    nor = nor * (1/modu)
-                    #make sure normal is outward facing
-                    l = 1
-                    m = 1
-                    l1 = 1
-                    m1 = 1
-                    for ii=1:mesh.ngl
-                        for jj=1:mesh.ngl
-                            if (mesh.connijk[iel,ii,jj] == ip)
-                                l=ii
-                                m=jj
-                            end
-                            if (mesh.connijk[iel,ii,jj] == ip1)
-                                l1 = ii
-                                m1 = jj
-                            end
-                        end
-                    end
-                    if (l == l1)
-                        ip2 = mesh.connijk[iel,3,m]
-                    else
-                        ip2 = mesh.connijk[iel,l,3]
-                    end
-                    v = [mesh.x[ip2]-x, mesh.y[ip2]-y]
-                    if (dot(v,nor) > 0.0)
-                        nor .= -nor
-                    end
-                    
-                    bdy_normals[e_iter,:] .= nor
-                    bdy_tangents[e_iter,:] .= tan
-                    for i=1:mesh.ngl
-                        ip = mesh.poin_in_bdy_edge[iedge,i]
-                        mesh.connijk_lag[e_iter,i,1] = ip
-                        for j=2:mesh.ngr
-                            # Depends on the base node's global id only: the
-                            # old id, from the edge's position along an
-                            # axis-aligned face (xmin/ymin and the edge length),
-                            # assumed one straight face of equal edges.
-                            gip = laguerre_layer_gid(mesh.gnpoin, lag_allb, mesh.ip2gip[ip], j, mesh.ngr)
-                            if (inputs[:xscale]==1.0)
-                                x_temp = mesh.x[ip] + nor[1]*gr.ξ[j]*factorx
-                            else
-                                x_temp = mesh.x[ip] + nor[1]*gr.ξ[j]*factorx/(inputs[:xscale] * 0.5)
-			    end
-                            if (inputs[:yscale] == 1.0)
-			                    y_temp = mesh.y[ip] + nor[2]*gr.ξ[j]*factory
-			                else 
-                                y_temp = mesh.y[ip] + nor[2]*gr.ξ[j]*factory/(inputs[:yscale] * 0.5)
-                            end
-			                matched = 0
-                            if (i == mesh.ngl || i == 1)
-                                iter_end = 0
-                                while (matched == 0 && iter_end == 0)
-                                    for e_check = 1:n_semi_inf
-                                        for i_check =1:mesh.ngl
-                                            for j_check =1:mesh.ngr
-                                                ip_check = mesh.connijk_lag[e_check,i_check,j_check]
-                                                if (ip_check != 0.0 && e_check != e_iter)
-                                                    if (AlmostEqual(x_temp,x_new[ip_check]) && AlmostEqual(y_temp,y_new[ip_check]))
-                                                        mesh.connijk_lag[e_iter,i,j] = ip_check
-                                                        matched = 1
-                                                    end
-                                                end
-                                            end
-                                        end 
-                                    end
-                                    iter_end = 1
-                                end    
-                            else
-                                x_new[iter] = x_temp#mesh.x[ip] + nor[1]*gr.ξ[j]*factorx
-                                y_new[iter] = y_temp#mesh.y[ip] + nor[2]*gr.ξ[j]*factory
-                                ip2gip_new[iter] = gip
-                                mesh.connijk_lag[e_iter,i,j] = iter
-                                mesh.gip2ip[gip] = iter
-                                iter += 1
-                                matched = 1
-                                
-                            end
-                            if (matched == 0)
-                                x_new[iter] = x_temp#mesh.x[ip] + nor[1]*gr.ξ[j]*factorx
-                                y_new[iter] = y_temp#mesh.y[ip] + nor[2]*gr.ξ[j]*factory
-                                ip2gip_new[iter] = gip
-                                mesh.connijk_lag[e_iter,i,j] = iter
-                                mesh.gip2ip[gip] = iter
-                                iter += 1 
-                            end
-                            
-                            #@info nor[1],nor[2],x_new[iter],y_new[iter], mesh.x[ip],mesh.y[ip]
-                        end
-                    end
-                    e_iter += 1
-                end
-            end
-            #@info mesh.npoin, iter - 1, mesh.ngr, n_semi_inf, e_iter - 1
+        if (mesh.lLaguerre)
+            # Layer nodes, connectivity and global ids: see laguerre_layer.jl.
+            # Called on every rank (collective), also on those without
+            # Laguerre edges (n_semi_inf = 0: no new nodes).
+            lay = build_laguerre_layer_2D(mesh.x, mesh.y, mesh, inputs, comm)
+            mesh.connijk_lag = KernelAbstractions.zeros(backend, TInt, Int64(n_semi_inf), Int64(mesh.ngl), Int64(mesh.ngr), 1)
+            KernelAbstractions.copyto!(backend, mesh.connijk_lag, lay.connijk_lag)
+            x_new = KernelAbstractions.zeros(backend, TFloat, lay.npoin)
+            y_new = KernelAbstractions.zeros(backend, TFloat, lay.npoin)
+            KernelAbstractions.copyto!(backend, x_new, TFloat.(lay.x))
+            KernelAbstractions.copyto!(backend, y_new, TFloat.(lay.y))
             mesh.npoin_original = mesh.npoin
-            mesh.npoin = iter -1
-            mesh.gnpoin += length(lag_allb)*(mesh.ngr-1)
+            mesh.npoin = lay.npoin
+            mesh.gnpoin += lay.ncol_global*(mesh.ngr-1)
+            mesh.gip2ip = KernelAbstractions.zeros(backend, TInt, mesh.gnpoin)
             mesh.x = x_new
             mesh.y = y_new
-            mesh.ip2gip = ip2gip_new
+            mesh.ip2gip = lay.ip2gip
             mesh.z = KernelAbstractions.zeros(backend, TFloat, mesh.npoin)
-           # mesh.nelem_semi_inf = n_semi_inf
         end
         if (mesh.lLaguerre)
             mesh.nelem_semi_inf = n_semi_inf

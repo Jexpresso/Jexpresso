@@ -51,6 +51,10 @@ function parse_commandline()
         help = "CI_MODE: true or false"
         default = "false"
         required = false
+
+        "--overrides"
+        help = "TOML file whose values replace those of user_inputs.jl"
+        default = nothing
     end
 
     return parse_args(s)
@@ -190,6 +194,27 @@ inputs = Dict{}()
 je_clear_prefetched_caches!()
 
 inputs = user_inputs()
+
+#--------------------------------------------------------
+# Optional overrides file, merged before any default is derived from the deck.
+# Rank 0 reads it and broadcasts the text, so that every rank applies the same
+# values, or fails with the same error, even if the file changes meanwhile.
+#--------------------------------------------------------
+overrides_file = parsed_args["overrides"]
+overrides_text = nothing
+if overrides_file !== nothing
+    if rank == 0 && isfile(overrides_file)
+        overrides_text = read(overrides_file, String)
+    end
+    overrides_text = MPI.bcast(overrides_text, 0, comm)
+    overrides_text === nothing && error("input overrides file not found: ", overrides_file)
+    override_changes = apply_input_overrides!(inputs, parse_input_overrides(overrides_text))
+    if rank == 0
+        println(" # Input overrides from ", overrides_file)
+        foreach(change -> println(" #   ", change), override_changes)
+    end
+end
+
 # Make the case directory available to the mesh/SEM cache helpers so cache
 # files live next to user_inputs.jl (per-case), not next to the shared
 # *.msh file.  This is what lets two cases that happen to point at the same
@@ -336,10 +361,22 @@ else
 end
 
 #--------------------------------------------------------
-# Save a copy of user_inputs.jl for the case being run
+# Save what was run: user_inputs.jl, the overrides, and the resulting inputs
 #--------------------------------------------------------
 if rank == 0
     cp(user_input_file, joinpath(OUTPUT_DIR, basename(user_input_file)); force = true)
+    saved_overrides_file = joinpath(OUTPUT_DIR, "input_overrides.toml")
+    if overrides_text === nothing
+        # With :loverwrite_output, a previous run may have left its own here.
+        rm(saved_overrides_file; force = true)
+    else
+        write(saved_overrides_file, overrides_text)
+    end
+    write_resolved_inputs(joinpath(OUTPUT_DIR, "resolved_inputs.toml"), inputs;
+                          run_info = Dict("equations" => parsed_equations,
+                                          "case"      => parsed_equations_case_name,
+                                          "ci_mode"   => parsed_CI_mode == "true",
+                                          "ranks"     => nparts))
 end
 
 #--------------------------------------------------------

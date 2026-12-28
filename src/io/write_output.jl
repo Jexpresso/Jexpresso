@@ -1195,6 +1195,14 @@ function read_output(SD, INPUT_DIR::String, inputs, npoin, outformat::HDF5; nvar
 end
 
 
+# HDF5 is imported at run time (_ensure_hdf5_loaded!), after the functions below
+# have been entered. Call these wrappers through Base.invokelatest: the names h5open
+# and h5read are then looked up in the new world. Passing h5open itself to invokelatest
+# is not enough: as an argument it is evaluated in the caller's old world, where
+# Julia ≥ 1.12 raises an UndefVarError.
+_h5open(args...) = h5open(args...)
+_h5read(args...) = h5read(args...)
+
 function write_hdf5(SD, mesh::St_mesh, q::AbstractArray, qe::AbstractArray, t, title::String, OUTPUT_DIR::String, inputs, varnames; iout=1, nvar=1, case="")
     # PERF: pull HDF5 into Jexpresso's namespace on first use; no-op
     # after that. Eager-loading HDF5 in src/Jexpresso.jl cost every
@@ -1206,12 +1214,8 @@ function write_hdf5(SD, mesh::St_mesh, q::AbstractArray, qe::AbstractArray, t, t
     mpi_size = MPI.Comm_size(comm)
     #Write one HDF5 file timestep
     #
-    # PERF note above explains why HDF5 is loaded lazily via @eval; that
-    # `@eval` bumps the global world age, but this very function (write_hdf5)
-    # was already compiled/entered in the OLDER world before the bump, so a
-    # direct `h5open(...)` call here would raise a world-age MethodError
-    # ("running in world age N, while current world is N+1"). Base.invokelatest
-    # forces the call to resolve against the current (post-@eval) world.
+    # Base.invokelatest because the lazy import above bumped the world age past
+    # the one this function is running in (see _h5open).
     if rank == 0
         fout_name = string(OUTPUT_DIR, "/t.h5")
         write_time = function (fid)
@@ -1221,25 +1225,25 @@ function write_hdf5(SD, mesh::St_mesh, q::AbstractArray, qe::AbstractArray, t, t
                 write(fid, "node_coords", Array(mesh.coords[1:dim, 1:mesh.npoin]))
             end
         end
-        Base.invokelatest(h5open, write_time, fout_name, "w")
+        Base.invokelatest(_h5open, write_time, fout_name, "w")
     end
     #Write one HDF5 file per variable
     for ivar = 1:nvar
         fout_name = string(OUTPUT_DIR, "/var_", ivar,"_",rank, ".h5")
         idx = (ivar - 1)*mesh.npoin
 
-        # NOTE the shape of this call. `invokelatest(h5open, name, "w") do fid`
+        # NOTE the shape of this call. `invokelatest(_h5open, name, "w") do fid`
         # would pass the do-block as invokelatest's FIRST argument, i.e. call
-        # the closure with (h5open, name, "w") and fail with
-        #   MethodError: no method matching (::var"#…")(::typeof(h5open), …)
+        # the closure with (_h5open, name, "w") and fail with
+        #   MethodError: no method matching (::var"#…")(::typeof(_h5open), …)
         # The closure has to be invokelatest's second argument, so that it
-        # lands where h5open(f, name, mode) expects it — as at the t.h5 write
+        # lands where _h5open(f, name, mode) expects it — as at the t.h5 write
         # above.
         write_var = function (fid)
             write(fid, "q",  q[idx+1:ivar*mesh.npoin])
             write(fid, "qe", qe[1:mesh.npoin, ivar])
         end
-        Base.invokelatest(h5open, write_var, fout_name, "w")
+        Base.invokelatest(_h5open, write_var, fout_name, "w")
 
     end
 end
@@ -1255,11 +1259,9 @@ function read_hdf5(SD, INPUT_DIR::String, inputs, npoin, nvar)
     
     #read one HDF5 file time
     #
-    # Base.invokelatest needed here too: _ensure_hdf5_loaded!() lazily
-    # @eval's `using HDF5` at runtime, which bumps the world age past the
-    # one this function was compiled/entered in (see write_hdf5 above).
+    # Base.invokelatest needed here too (see _h5read).
     fout_name = string(INPUT_DIR, "/t.h5")
-    time = rank == 0 ? convert(Float64, Base.invokelatest(h5read, fout_name, "time")) : 0.0
+    time = rank == 0 ? convert(Float64, Base.invokelatest(_h5read, fout_name, "time")) : 0.0
     time = MPI.bcast(time, 0, comm)
     if inputs isa AbstractDict
         inputs[:tinit] = time
@@ -1272,8 +1274,8 @@ function read_hdf5(SD, INPUT_DIR::String, inputs, npoin, nvar)
     for ivar = 1:nvar
         fout_name   = string(INPUT_DIR, "/var_", ivar,"_",rank, ".h5")
         idx         = (ivar - 1)*npoin
-        q[:, ivar]  = convert(Array{Float64, 1}, Base.invokelatest(h5read, fout_name, "q"))
-        qe[:, ivar] = convert(Array{Float64, 1}, Base.invokelatest(h5read, fout_name, "qe"))
+        q[:, ivar]  = convert(Array{Float64, 1}, Base.invokelatest(_h5read, fout_name, "q"))
+        qe[:, ivar] = convert(Array{Float64, 1}, Base.invokelatest(_h5read, fout_name, "qe"))
     end
     
     return q, qe

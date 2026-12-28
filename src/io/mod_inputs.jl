@@ -188,61 +188,7 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
        delete!(inputs, :lwall_model)
     end
 
-    # Default to the rank-0-read + MPI.bcast mesh path on every platform.
-    # The alternative — `GmshDiscreteModel(parts, file)` in the
-    # `lxy_partition=false` branch of `mod_mesh_read_gmsh!` — goes
-    # through GridapGmsh's "distributed" constructor, which (depending
-    # on the release) parses the .msh file on every rank: nparts × file
-    # I/O, nparts × gmsh parses, nparts × peak GMSH memory. On a laptop
-    # with a non-trivial mesh that adds minutes to pre-processing
-    # before the time-loop even starts.
-    #
-    # Originally this was macOS-only because the parallel constructor
-    # SIGBUSes on Apple Silicon + Open MPI. The serial-read + bcast
-    # path has since been the macOS default with no issues, so make it
-    # the default on Linux too. Users who need a different partition
-    # strategy can still opt out by setting `:lxy_partition => false`
-    # in their user_inputs.jl.
-    #
-    # WHAT THIS FLAG ALSO DOES, AND WHY THE DEFAULT IS STILL `true`.
-    # The `true` branch does not only choose the READ strategy above; it
-    # also imposes a COLUMNAR x-y CELL PARTITION, because
-    # _compute_xy_partition (mesh.jl) bins cells into a uniform nx × ny
-    # grid by centroid so each rank owns a rectangular block of the
-    # bounding box. That partition is what a 1D-implicit scheme (IMEX,
-    # HEVI) needs, since a vertical column has to live on one rank, and
-    # it is the only thing it is for.
-    #
-    # A uniform geometric bin only balances a UNIFORM mesh. Running the
-    # same algorithm over three meshes in this repo, max load / ideal:
-    #
-    #                                        16      32      64 ranks
-    #   ffs_step_M7        uniform h        1.19x   1.19x   1.27x
-    #   ffs_step_M7_round  unstructured     1.27x   1.31x   1.36x
-    #   shock_circle_M7    2.2 mm wall,
-    #                      77 mm far field  5.68x   6.66x   7.55x
-    #
-    # i.e. on a wall-clustered grid at 64 ranks one rank owns 1687 cells
-    # against an ideal 223 and every other rank waits for it. Any graded
-    # mesh has that problem — a boundary layer, a refined shock region,
-    # AMR — and the more graded the grid, the worse it gets. A deck on
-    # such a mesh should set `:lxy_partition => false`; CompEuler/
-    # shock_circle_M7 and CompEuler/rampCaoEtAl2021 do.
-    #
-    # It ought to be false by DEFAULT — a column partition is a
-    # column-solver choice, not a global one — and it is not, only
-    # because the flag currently carries the read strategy with it.
-    # Flipping it today would move all 123 gmsh-reading decks onto the
-    # distributed constructor, i.e. onto the nparts × parse cost and the
-    # Apple Silicon SIGBUS, and would change the answers of the decks
-    # whose DynSGS norms are partition-dependent (`:dsgs_norms =>
-    # "rank"`: MHD/smoothVortex, ShallowWater/SoliWaveIslandDSGS).
-    #
-    # The fix is to split the two concerns: keep the rank-0 read + bcast
-    # on BOTH branches and let :lxy_partition decide only the
-    # cell_to_part map — which is exactly what the CAVEAT already
-    # standing in the `false` branch of mod_mesh_read_gmsh! proposes.
-    # Once that is done this default should become false.
+    # HEVI and IMEX use horizontal bins to keep vertical columns together.
     if(!haskey(inputs, :lxy_partition))
         inputs[:lxy_partition] = hevi_enabled(inputs) || imex3d_enabled(inputs)
     end
@@ -970,7 +916,7 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     end
     # NOTE :lmerge_coincident_nodes / :node_merge_tol are gone with the bespoke
     # shell reader. A watertight gmsh grid carries one node per seam location
-    # already, and Gridap's topology is built from the node ids in the file, so
+    # already, and the mesh topology is built from the node ids in the file, so
     # there is nothing to merge. A grid that really does duplicate its seam
     # nodes is a broken grid: fix it in gmsh (share the curves between panels)
     # rather than stitching it back together at read time.
@@ -1824,17 +1770,28 @@ function mod_inputs_check(inputs, key, value, error_or_warning::String)
 
 end
 
-function build_tspan(inputs, TFloat)
-    if get(inputs, :lamr, false) == true
-        amr_freq = inputs[:amr_freq]
-        Δt_amr   = amr_freq * inputs[:Δt]
-        # clamped to tend (a short test otherwise runs a whole first AMR window)
-        [TFloat(inputs[:tinit]), TFloat(min(inputs[:tinit] + inputs[:amr_start_time] + Δt_amr, inputs[:tend]))]
-    else
-        [TFloat(inputs[:tinit]), TFloat(inputs[:tend])]
+function _initial_time_window(inputs, T, run_start)
+    t, tend = T(inputs[:tinit]), T(inputs[:tend])
+    get(inputs, :lamr, false) || return (tspan = [t, tend], adapt_now = false)
+
+    interval = inputs[:amr_freq] * inputs[:Δt]
+    interval > 0 || throw(ArgumentError("AMR requires a positive :amr_freq * :Δt"))
+    restarting = get(inputs, :lrestart_amr, false) && inputs[:tinit] > run_start
+    origin = restarting ? run_start : inputs[:tinit]
+    next_adapt = T(origin + inputs[:amr_start_time] + interval)
+    adapt_now = false
+    if restarting
+        # Diagnostic checkpoints precede the AMR pass at the same time.
+        k = max(0, round(Int, (t - next_adapt) / interval))
+        nearest = T(next_adapt + k * interval)
+        tol = min(interval / 4, 8 * eps(max(abs(t), abs(nearest))))
+        adapt_now = t < tend && abs(t - nearest) <= tol
+        next_adapt = (adapt_now || nearest <= t) ? T(nearest + interval) : nearest
     end
+    return (tspan = [t, min(tend, next_adapt)], adapt_now = adapt_now)
 end
 
+build_tspan(inputs, TFloat) = _initial_time_window(inputs, TFloat, inputs[:tinit]).tspan
 
 function mod_inputs_print_welcome(rank = 0)
     if rank == 0

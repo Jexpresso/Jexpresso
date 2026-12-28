@@ -47,8 +47,10 @@ using Jexpresso
 using Jexpresso: mod_mesh_mesh_driver, build_sphere_metrics, check_sphere_metrics,
                  build_sphere_params, sphere_rhs!, sphere_filter!,
                  sphere_relative_vorticity!
-using PartitionedArrays, MPI
+using MPI
 using Printf
+
+MPI.Initialized() || MPI.Init()
 
 const CASE_MSH = joinpath(@__DIR__, "..", "problems", "ShallowWater", "SWsphere",
                           "cubed_sphere.msh")
@@ -133,7 +135,7 @@ function worst_shared_disagreement(gips, vals, comm)
 end
 
 
-with_mpi() do distribute
+let distribute = Jexpresso.je_partition(MPI.COMM_WORLD)
 
     comm   = MPI.COMM_WORLD
     rank   = MPI.Comm_rank(comm)

@@ -454,6 +454,7 @@ function _schur_gpu_data(params, op, sch)
     b = sch.pc.base
     nu = b.nu
     m = sch.ws.m
+    gidx_c, grc = _gpu_child_scatter_setup(mesh)
     D = SchurGPUData(mesh.connijk, params.metrics.Je, A, npoin, nelem, ngl, nh, nu,
                      CuArray{Int32}(gc.cT), CuArray(gc.Gm), CuArray(gc.DT),
                      CuArray(Vector{TFloat}(params.Minv)),
@@ -466,12 +467,12 @@ function _schur_gpu_data(params, op, sch)
                      size(A.Bin_g, 1) > 0 ? _csr(A.Bin_g) : nothing,
                      size(A.Bout_g, 1) > 0 ? _csr(A.Bout_g) : nothing,
                      size(A.Sg, 1) > 0 ? _csr(A.Sg) : nothing,
-                     _gpu_gidx(mesh, A.glocal), _gpu_gidx(mesh, mesh.cgip_local),
+                     _gpu_gidx(mesh, A.glocal), gidx_c,
                      size(A.Bin_g, 1) > 0 ? CUDA.zeros(TFloat, size(A.Bin_g, 1)) : nothing,
                      size(A.Sg, 1) > 0 ? CUDA.zeros(TFloat, size(A.Sg, 1)) : nothing,
                      zeros(length(A.bp)), zeros(length(A.bc)),
                      isempty(A.glocal) ? nothing : CUDA.zeros(TFloat, length(A.glocal)),
-                     isempty(mesh.cgip_local) ? nothing : CUDA.zeros(TFloat, length(mesh.cgip_local)),
+                     grc,
                      CuArray(Vector{Bool}(op.wallx)), CuArray(Vector{Bool}(op.wally)),
                      CuArray(Vector{Bool}(op.wall)),
                      z(), z(), z(), z(), z(), z(),
@@ -585,6 +586,14 @@ function _gpu_gidx(mesh, gips)
     return CuArray(Int32[Int32(mesh.gip2ip[g]) for g in gips])
 end
 
+function _gpu_child_scatter_setup(mesh)
+    isempty(mesh.cgip_local) && return nothing, nothing
+    targets, source = _nc_child_scatter_map(mesh)
+    n = length(targets)
+    return CuArray(Int32.(targets)), (source = source,
+        nrecv = length(mesh.cgip_local), host = Vector{TFloat}(undef, n), device = CUDA.zeros(TFloat, n))
+end
+
 # assemble_mpi!(x, op.dss_cache) on ONE rank: periodic images are separate local points
 # with the same global id, merged by the assembler's sum. Q x = sum over the copies,
 # checked against assemble_mpi! itself.
@@ -690,10 +699,12 @@ function _gpu_scatter!(t, D::SchurGPUData)
         cache = D_ghost_c[]
         send_and_receive!(cache, D.hbc)
         if D.gidx_c !== nothing
-            length(cache.combined_recv_data) == length(D.gidx_c) ||
-                error("schur_gpu: ghost scatter received $(length(cache.combined_recv_data)) values for $(length(D.gidx_c)) points")
-            copyto!(D.grc, 1, cache.combined_recv_data, 1, length(D.gidx_c))
-            t[D.gidx_c] = D.grc
+            buf = D.grc
+            length(cache.combined_recv_data) == buf.nrecv ||
+                error("schur_gpu: ghost scatter received $(length(cache.combined_recv_data)) values, expected $(buf.nrecv)")
+            copyto!(buf.host, view(cache.combined_recv_data, buf.source))
+            copyto!(buf.device, buf.host)
+            t[D.gidx_c] = buf.device
         end
     end
     _gpu_orphan!((t,), D)

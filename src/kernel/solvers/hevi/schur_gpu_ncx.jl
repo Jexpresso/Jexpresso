@@ -226,7 +226,8 @@ function _gpu_ncx_build(params, op, A::SchurNCMats, comm)
         rows[A.Sh[r]] = (A.Scol[k], A.Sval[k])
     end
     for (tgt, gs, vs) in grows
-        rows[tgt] = ([haskey(g2loc, g) ? g2loc[g][1] : npoin + hidx[g] for g in gs], vs)
+        cols = [haskey(g2loc, g) ? g2loc[g][1] : npoin + hidx[g] for g in gs]
+        _nc_assign_ip!(rows, tgt, (cols, vs), mesh.ip_dup_next)
     end
     htgt = sort!(collect(keys(rows)))
     hptr, hcol = _ncx_csr([rows[t][1] for t in htgt])

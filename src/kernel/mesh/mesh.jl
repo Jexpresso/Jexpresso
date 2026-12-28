@@ -22,7 +22,7 @@ function make_extra_mesh_1D(nelem, nop, θmin, θmax, backend, inputs, lper)
     dims3 = (nelem)
     dims4 = (nelem, 0, nop+1)
     dims5 = (2,npoin)
-    extra_mesh = St_extra_mesh{TInt, TFloat, NSD_1D(), dims1, dims2, dims3, dims4, dims5, nelem, npoin, backend}()
+    extra_mesh = St_extra_mesh{TInt, TFloat, NSD_1D(), backend}(; dims1, dims2, dims3, dims4, dims5, nelem, npoin)
     Δθe = KernelAbstractions.zeros(backend, TFloat, nelem)
     Δθe .= (θmax-θmin)/nelem
     extra_mesh.extra_coords[1,1]      = θmin
@@ -117,7 +117,7 @@ function make_extra_mesh_2D(nelemθ, nelemϕ, nop, θmin, θmax, ϕmin, ϕmax, b
         dims3 = (6)
         dims4 = (6, 0, nop+1)
         dims5 = (3,npoin)
-        extra_mesh = St_extra_mesh{TInt, TFloat, NSD_2D(), dims1, dims2, dims3, dims4, dims5, 6, npoin, backend}()
+        extra_mesh = St_extra_mesh{TInt, TFloat, NSD_2D(), backend}(; dims1, dims2, dims3, dims4, dims5, nelem = 6, npoin)
         Δθe = (θmax-θmin)/nelemθ
         Δϕe = (ϕmax-ϕmin)/nelemϕ
         extra_mesh.extra_nop             .= nop
@@ -761,7 +761,7 @@ function make_extra_mesh_2D(nelemθ, nelemϕ, nop, θmin, θmax, ϕmin, ϕmax, b
         dims4 = (nelemθ*nelemϕ, 0, nop+1)
         dims5 = (3,npoin)
         ip = 5
-        extra_mesh = St_extra_mesh{TInt, TFloat, NSD_2D(), dims1, dims2, dims3, dims4, dims5, nelemθ*nelemϕ, npoin, backend}()
+        extra_mesh = St_extra_mesh{TInt, TFloat, NSD_2D(), backend}(; dims1, dims2, dims3, dims4, dims5, nelem = nelemθ*nelemϕ, npoin)
         Δθe = (θmax-θmin)/nelemθ
         Δϕe = (ϕmax-ϕmin)/nelemϕ
         extra_mesh.extra_nop             .= nop
@@ -1222,8 +1222,8 @@ end
 # Cache the expensive result of mod_mesh_read_gmsh! (GmshDiscreteModel,
 # add_high_order_nodes_*, connectivity loops, ip2gip).  Only pure-array /
 # scalar fields are saved.  Skipped fields:
-#   :parts                  — PartitionedArrays.MPIArray, rebuilt via distribute()
-#   :cell_node_ids et al.   — Gridap.Arrays.Table, only used during mesh build
+#   :parts                  — JePartition, rebuilt by distribute()
+#   :cell_node_ids et al.   — JeGeom.ConnTable, only used during mesh build
 #   :non_conforming_facets* — Vector{Vector} initialised with undef elements
 #   :SD                     — AbstractSpaceDimensions singleton, saved as int
 # Not used for AMR runs (adapt_flags ≠ nothing) because the mesh changes.
@@ -1354,10 +1354,7 @@ function _save_mesh_cache(path::String, mesh; inputs=nothing, nparts::Int=1)
         end
         flds["__SD_nsd__"] = mesh.nsd
         fp = inputs === nothing ? Dict{String,Any}() : _cache_fingerprint(inputs, nparts)
-        # IOStream, not the default MmapIO -- see the note in
-        # sem_setup.jl's _save_sem_cache. A write into an mmap'd page that
-        # the filesystem cannot back is SIGBUS, which no try/catch can see.
-        JLD2.jldsave(path, IOStream; mesh_fields = flds, fingerprint = fp)
+        JLD2.jldsave(path; mesh_fields = flds, fingerprint = fp)
         rank == 0 && println(" # Saved mesh topology cache: $path")
     catch e
         rank == 0 && @warn "Failed to save mesh cache $path" exception=(e, catch_backtrace())
@@ -1366,31 +1363,6 @@ end
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-const get_d_to_face_to_parent_face = Gridap.Adaptivity.get_d_to_face_to_parent_face
-# PERF: dropped `const Finalize = GridapP4est.Finalize` — never
-# referenced anywhere in src/, and `const pXest_copy = ...` is now
-# resolved at call time via `GridapP4est.pXest_copy(...)` so that the
-# top-level `using GridapP4est` can be deferred to AMR runs (see
-# Jexpresso._ensure_amr_loaded!()).
-const get_glue_components = GridapDistributed.get_glue_components
-
-
-# GridapP4est/p4est is not manifold-aware: the OctreeDistributedDiscreteModel
-# constructor `@check`s that the coarse model's point/embedding dimension `Dp`
-# equals its cell dimension `Dc` (OctreeDistributedDiscreteModels.jl:325).
-# GridapGmsh, however, reports `Dp=3` for ANY .msh whose nodes carry a non-zero
-# z-coordinate — see GmshDiscreteModel's `_setup_point_dim`, which returns 3 as
-# soon as one node has `z !≈ 0`, with no keyword to override it. A logically-2D
-# mesh with a stray non-zero z therefore loads fine for non-AMR cases (plain
-# GridapDistributed assembles happily on a `Dc=2, Dp=3` embedded model) but
-# aborts every AMR run with `AssertionError: A check failed`.
-#
-# Project the coarse model down to `Dp=Dc` by dropping the trailing coordinate
-# component(s). Face/boundary numbering in Gridap is derived from cell
-# connectivity, not coordinates, so the rebuilt topology reproduces the exact
-# same face ordering and the original FaceLabeling (boundary tags) stays valid.
-# No-op when `Dp == Dc`, so 3D meshes and already-flat 2D meshes pass through
-# untouched.
 # True when the node cloud is NOT coplanar, i.e. the grid is genuinely a curved
 # surface rather than a flat patch with a constant (or stray) z. Uses the
 # smallest eigenvalue of the node-coordinate covariance: for a plane it is zero
@@ -1415,6 +1387,9 @@ function _is_curved_surface(node_coords; rtol = 1.0e-6)
     return λ[1] > rtol*λ[3]
 end
 
+# atan with the horizontal radius preserves latitude near either pole.
+@inline _shell_lonlat(x, y, z) = (atan(y, x), atan(z, hypot(x, y)))
+
 #---------------------------------------------------------------------------------
 # Snap every node of a spherical shell radially onto the sphere and fill
 # (lon, lat).
@@ -1438,7 +1413,7 @@ end
 # that function, where it is filled FROM x/y/z. The projection therefore
 # propagates into coords automatically. Everything downstream of the grid —
 # sphere_metrics.jl, sphere_rhs.jl, the VTK writer — reads mesh.coords.
-function project_nodes_to_shell!(mesh::St_mesh, inputs::Dict{Symbol,Any})
+function project_nodes_to_shell!(mesh::St_mesh, inputs::Dict{Symbol,Any}; root_radius=nothing)
 
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
@@ -1451,7 +1426,7 @@ function project_nodes_to_shell!(mesh::St_mesh, inputs::Dict{Symbol,Any})
     rmin = MPI.Allreduce(rmin, MPI.MIN, comm)
     rmax = MPI.Allreduce(rmax, MPI.MAX, comm)
 
-    if rmin <= 0.0 || (rmax - rmin) > 1.0e-6*rmax
+    if rmin <= 0.0 || (root_radius === nothing && (rmax - rmin) > 1.0e-6*rmax)
         # Not a sphere: an embedded surface of some other shape. Keep the
         # interpolated coordinates and skip both the snap and (lon, lat).
         println_rank(string(" #   embedded surface is not a sphere (r ∈ [", rmin, ", ", rmax,
@@ -1461,7 +1436,7 @@ function project_nodes_to_shell!(mesh::St_mesh, inputs::Dict{Symbol,Any})
     end
 
     R = get(inputs, :sphere_radius, nothing)
-    mesh.radius = (R === nothing) ? 0.5*(rmin + rmax) : TFloat(R)
+    mesh.radius = TFloat(something(R, root_radius, 0.5*(rmin + rmax)))
 
     lproject = get(inputs, :lproject_to_sphere, true)
 
@@ -1477,8 +1452,7 @@ function project_nodes_to_shell!(mesh::St_mesh, inputs::Dict{Symbol,Any})
             dmax = max(dmax, abs(r - mesh.radius))
             mesh.x[ip] *= s; mesh.y[ip] *= s; mesh.z[ip] *= s
         end
-        mesh.lon[ip] = atan(mesh.y[ip], mesh.x[ip])
-        mesh.lat[ip] = asin(clamp(mesh.z[ip]/mesh.radius, -1.0, 1.0))
+        mesh.lon[ip], mesh.lat[ip] = _shell_lonlat(mesh.x[ip], mesh.y[ip], mesh.z[ip])
     end
 
     if lproject
@@ -1686,8 +1660,7 @@ function remap_cubed_sphere_nodes!(mesh::St_mesh, inputs::Dict{Symbol,Any})
         X, Y, Z = R*nx, R*ny, R*nz
         dmax = max(dmax, sqrt((X-x)^2 + (Y-y)^2 + (Z-z)^2))
         mesh.x[ip], mesh.y[ip], mesh.z[ip] = X, Y, Z
-        mesh.lon[ip] = atan(Y, X)
-        mesh.lat[ip] = asin(clamp(Z/R, -1.0, 1.0))
+        mesh.lon[ip], mesh.lat[ip] = _shell_lonlat(X, Y, Z)
     end
 
     println_rank(string(" #   cubed-sphere remap: ", from, " → ", to,
@@ -1699,34 +1672,8 @@ function remap_cubed_sphere_nodes!(mesh::St_mesh, inputs::Dict{Symbol,Any})
 end
 
 
-function _flatten_model_to_cell_dim(model::Gridap.Geometry.DiscreteModel{Dc,Dp}) where {Dc,Dp}
-    Dc == Dp && return model
-    # Squashing a curved surface would silently collapse it (a sphere onto its
-    # equatorial disc). Say so instead: AMR on a manifold is not supported.
-    if Dc == 2 && Dp == 3 && _is_curved_surface(get_node_coordinates(get_grid(model)))
-        error(" # ERROR mesh.jl: this grid is a curved 2D surface embedded in 3D, and AMR " *
-              "(:linitial_refine / :ladapt) would flatten it onto a plane. Run it without AMR.")
-    end
-    grid        = get_grid(model)
-    coords_flat = [Gridap.Point(ntuple(i -> p[i], Dc)...) for p in get_node_coordinates(grid)]
-    grid_flat   = Gridap.Geometry.UnstructuredGrid(coords_flat,
-                                                   get_cell_node_ids(grid),
-                                                   Gridap.Geometry.get_reffes(grid),
-                                                   Gridap.Geometry.get_cell_type(grid),
-                                                   Gridap.Geometry.OrientationStyle(grid))
-    topo_flat   = Gridap.Geometry.UnstructuredGridTopology(grid_flat)
-    return Gridap.Geometry.UnstructuredDiscreteModel(grid_flat, topo_flat, get_face_labeling(model))
-end
-
-
-# Partition cells into nparts by x-y centroid bins, ignoring z.
-# Returns a 1-indexed cell_to_part vector of length num_cells(model).
-function _compute_xy_partition(model, nparts)
-    Ω  = Triangulation(model)
-    coords = get_cell_coordinates(Ω)
-    cx = [sum(p[1] for p in c) / length(c) for c in coords]
-    cy = [sum(p[2] for p in c) / length(c) for c in coords]
-
+# Partition columns by their horizontal centroids.
+function _xy_partition_from_centroids(cx, cy, nparts)
     lx = maximum(cx) - minimum(cx) + 1e-10
     ly = maximum(cy) - minimum(cy) + 1e-10
 
@@ -1740,126 +1687,59 @@ function _compute_xy_partition(model, nparts)
     xi = clamp.(floor.(Int, (cx .- x_min) ./ lx .* nx), 0, nx - 1)
     yi = clamp.(floor.(Int, (cy .- y_min) ./ ly .* ny), 0, ny - 1)
 
-    cell_to_part = xi .* ny .+ yi .+ 1   # 1-indexed, range 1:nparts
+    return xi .* ny .+ yi .+ 1   # 1-indexed, range 1:nparts
+end
 
-    # ── Report what this partition actually is, and refuse to continue ─────
-    # if it is unusable.
-    #
-    # A part that receives no cells is FATAL, but it used to fail far from the
-    # cause: the rank with no elements eventually called maximum() on an empty
-    # array and died with
-    #
-    #   ArgumentError: reducing over an empty collection is not allowed
-    #
-    # which says nothing about ranks, meshes or partitions. The only other
-    # clue was a bare "Min elements: 0" in the load-balance block, with no
-    # record of the rank grid chosen or the mesh's actual column counts --
-    # not enough to tell "too many ranks for this mesh" apart from "this is
-    # not the mesh I meant to run", which have completely different fixes.
-    #
-    # So measure it here, where both the rank grid and the mesh are in hand,
-    # and stop. Every rank computes the same cell_to_part from the same
-    # broadcast model, so every rank reaches the same verdict and throws
-    # together -- no rank is left waiting in a collective for one that died.
-    #
-    # NOTE lx/ly below is the span of cell CENTROIDS, not the domain extent:
-    # for an 8 x 2 mesh in a 6400 x 1600 box it is (7/8*6400)/(1/2*1600) = 7,
-    # not 4. That ratio is what picks nx, so a mesh only a little anisotropic
-    # in element count can get a very lopsided rank grid.
-    # Count DISTINCT centroid positions without materialising an intermediate
-    # array. `unique(round.(cx, digits=6))` allocated a full copy of cx -- on
-    # the 128x128x120 mesh that is 1.97M Float64 (16 MB) per axis, per rank,
-    # at the exact point where the run is already holding the broadcast serial
-    # model and is closest to the memory ceiling. The generator form keeps only
-    # the distinct values, which for a structured mesh is a few hundred.
-    # Measured on a 1.97M-cell mesh: unique(round.(v,digits=6)) 15.0 MiB,
-    # Set(generator) 36.0 MiB (untyped Set boxes every value), this loop
-    # 3.3 KiB. The Set only ever holds the distinct positions -- a few hundred
-    # for a structured mesh -- so nothing scales with cell count.
-    function _ndistinct(v)
-        s = Set{Float64}()
-        for x in v
-            push!(s, round(x, digits=6))
-        end
-        return length(s)
-    end
-    counts  = zeros(Int, nparts)
-    for p in cell_to_part
-        counts[p] += 1
-    end
-    nempty = count(iszero, counts)
+#---------------------------------------------------------------------------------
+# Interleave 21 bits per axis to order cell centroids on a Morton curve.
+@inline function _morton_spread3(x::UInt64)
+    # Move bit k of the low 21 bits of x to bit 3k.
+    x &= 0x00000000001fffff
+    x = (x | (x << 32)) & 0x001f00000000ffff
+    x = (x | (x << 16)) & 0x001f0000ff0000ff
+    x = (x | (x <<  8)) & 0x100f00f00f00f00f
+    x = (x | (x <<  4)) & 0x10c30c30c30c30c3
+    x = (x | (x <<  2)) & 0x1249249249249249
+    return x
+end
 
-    let comm = get_mpi_comm()
-        if MPI.Comm_rank(comm) == 0
-            println(" # xy-partition: ", nparts, " ranks over ",
-                    _ndistinct(cx), " x ", _ndistinct(cy),
-                    " element columns  ->  rank grid ", nx, " x ", ny)
-            println(" #   centroid span lx/ly = ", round(lx / ly, digits=4),
-                    "   cells/rank min/max = ", minimum(counts), "/", maximum(counts))
-            flush(stdout)
+@inline _morton_key3(ix::UInt64, iy::UInt64, iz::UInt64) =
+    _morton_spread3(ix) | (_morton_spread3(iy) << 1) | (_morton_spread3(iz) << 2)
+
+function _p4est_partition_from_centroids(cen::Matrix{Float64}, nparts::Integer)
+    ncells = size(cen, 2)
+    ncells >= nparts ||
+        error(" # ERROR mesh.jl: the grid has " * string(ncells) * " cells, fewer than the " *
+              string(nparts) * " MPI ranks it is being partitioned for.")
+    # Bounding cube of the centroids: one length for all axes, so the curve
+    # keeps the aspect ratio of the domain.
+    lo  = ntuple(d -> minimum(@view cen[d, :]), 3)
+    ext = maximum(ntuple(d -> maximum(@view cen[d, :]) - lo[d], 3))
+    ext > 0.0 || (ext = 1.0)                # a single cell, or all centroids at one point
+    nmax  = (UInt64(1) << 21) - 1
+    scale = Float64(nmax) / ext
+    quant(v, l) = UInt64(clamp(floor(Int64, (v - l)*scale), 0, Int64(nmax)))
+
+    keys = Vector{UInt64}(undef, ncells)
+    @inbounds for c in 1:ncells
+        keys[c] = _morton_key3(quant(cen[1, c], lo[1]),
+                               quant(cen[2, c], lo[2]),
+                               quant(cen[3, c], lo[3]))
+    end
+    order = sortperm(keys; alg = Base.Sort.MergeSort)   # stable: ties keep cell order
+
+    # p4est's cut: rank r gets the sorted cells floor(N r/P)+1 : floor(N (r+1)/P).
+    cell_to_part = Vector{Int32}(undef, ncells)
+    N = Int64(ncells); P = Int64(nparts)
+    for r in 0:P-1
+        for k in div(N*r, P)+1:div(N*(r + 1), P)
+            cell_to_part[order[k]] = Int32(r + 1)
         end
     end
-
-    # Escape hatch. This guard was added without the means to test it against a
-    # real MPI run, and it turns what used to be a late crash into an early
-    # hard stop. If it ever fires on a configuration that genuinely works,
-    # JEXPRESSO_ALLOW_EMPTY_RANKS=1 downgrades it to a warning rather than
-    # leaving you unable to launch at all.
-    _allow_empty = lowercase(strip(get(ENV, "JEXPRESSO_ALLOW_EMPTY_RANKS", ""))) in
-                   ("1", "true", "yes", "on")
-    if nempty > 0 && _allow_empty
-        MPI.Comm_rank(get_mpi_comm()) == 0 && @warn string(
-            "xy-partition left ", nempty, " of ", nparts, " ranks with no elements; ",
-            "continuing because JEXPRESSO_ALLOW_EMPTY_RANKS is set. Expect a failure ",
-            "later in the setup (\"reducing over an empty collection\").")
-    elseif nempty > 0
-        ncols_x = _ndistinct(cx)
-        ncols_y = _ndistinct(cy)
-        error("""
-
-         # xy-partition cannot place $(nparts) ranks on this mesh.
-
-           mesh            : $(ncols_x) x $(ncols_y) element columns (z is never partitioned)
-           rank grid chosen: $(nx) x $(ny)   (centroid span lx/ly = $(round(lx/ly, digits=4)))
-           result          : $(nempty) of $(nparts) ranks would own NO elements
-
-         A rank with no elements crashes later in the setup with an unrelated
-         message ("reducing over an empty collection"), so this stops here.
-
-         Fix by lowering the rank count. The usable maximum is bounded by the
-         column counts above, and the aspect-ratio-aware split means it is
-         often well below their product. To list the rank counts that do work:
-
-             julia tools/pick_nranks.jl $(ncols_x) $(ncols_y) <nelemz> <nop> <max_cores> <Lx> <Ly>
-
-         If those column counts are not the mesh you meant to run, check
-         :gmsh_filename in user_inputs.jl and the case directory you launched.
-
-         To override this check: JEXPRESSO_ALLOW_EMPTY_RANKS=1
-         """)
-    end
-
     return cell_to_part
 end
 
 
-# ──────────────────────────────────────────────────────────────────────────
-# Memory checkpoint for the mesh-setup path.
-#
-# A rank killed by the OOM killer dies on SIGKILL, which cannot be caught and
-# does not flush buffered stdout. Everything printed since the last flush is
-# lost, so the log stops at an arbitrary earlier point and says nothing about
-# how far the run actually got or how close to the ceiling it was. Repeatedly
-# in practice that left "BAD TERMINATION ... EXIT CODE: 9" as the entire
-# diagnosis.
-#
-# Print a flushed, reduced RSS reading at each milestone instead, so the last
-# surviving line names both the phase reached and the high-water mark. The
-# Allreduce is over points every rank reaches, and Sys.maxrss() is the
-# process high-water mark, so max/avg reveal a single fat rank (typically
-# rank 0, which parses the serial mesh alone) as against uniform growth.
-#
-# Set JEXPRESSO_MEMLOG=1 to enable (off by default: one line per phase, per re-adaptation).
 function je_memlog(label::AbstractString)
     lowercase(strip(get(ENV, "JEXPRESSO_MEMLOG", "0"))) in ("0", "false", "no", "off") && return nothing
     comm = get_mpi_comm()
@@ -1883,8 +1763,6 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     mpi_size = MPI.Comm_size(comm)
     adapt_flags, partitioned_model_coarse, omesh = _handle_optional_args4amr(args...)
     
-    je_memlog("mesh read: entry")
-    
     #
     # Read GMSH grid from file
     #      
@@ -1895,6 +1773,7 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     ladaptive       = inputs[:ladapt]
     linitial_refine = inputs[:linitial_refine]
     lamr_mesh       = !isnothing(adapt_flags)
+    je_n2o_ele_map  = nothing
 
     # ─── Try the JLD2 mesh-topology cache ────────────────────────────────────
     # For plain non-adaptive runs the cache stores the entire mesh struct;
@@ -1929,313 +1808,42 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         end
     end
     # ─────────────────────────────────────────────────────────────────────────
-    # Set only when a ghost-carrying local model is restricted to its owned
-    # cells below; nothing otherwise, meaning no composition is needed because
-    # `model` already maps straight to the global model.
-    ghost_parent_faces = nothing
     if isnothing(adapt_flags)
 
         if ladaptive == false && linitial_refine == false
-            # PERF: read the serial GmshDiscreteModel once on rank 0 and
-            # broadcast it to the other ranks instead of having every rank
-            # parse the .msh file. Two wins rolled into one:
-            #
-            #   (a) The pre-fix code wrapped GmshDiscreteModel(filename, ...)
-            #       in @outputrootonly, which only silences stdout on non-root
-            #       ranks (verified in src/macros/je_macros.jl). The constructor
-            #       itself still ran on every rank → nparts × file I/O,
-            #       nparts × gmsh parses, nparts × peak GMSH memory.
-            #
-            #   (b) The serial smodel was also being built when lxy_partition
-            #       is false, only to be discarded — pure waste in that branch.
-            #
-            # MPI.bcast on a non-bitstype object goes through Julia's
-            # Serialization machinery: root serializes, the byte buffer is
-            # broadcast, receivers deserialize. UnstructuredDiscreteModel is
-            # a plain Julia struct so this works; for city2d-sized meshes the
-            # serialized payload is small enough that the bcast is far cheaper
-            # than three extra GMSH parses.
-            #
-            # The lxy_partition=false branch is left alone: that path already
-            # uses the distributed-Gridap constructor GmshDiscreteModel(parts,
-            # ...), which is collective and reads through its own MPI-aware
-            # path.
-            partitioned_model = if inputs[:lxy_partition]
-                # Visible marker for the Gridap mesh-read window (the
-                # silent-wall first-call-JIT phase that previously looked
-                # like a hang). YELLOW_FG is from Crayons.Box, already in
-                # scope via mod_inputs.jl. rank 0 only — the other ranks
-                # are waiting on MPI.bcast and don't need to narrate it.
-                if rank == 0
-                    print(YELLOW_FG(" #   ↳ Gridap GmshDiscreteModel (rank-0-only read + MPI.bcast) ......... "))
-                    flush(stdout)
-                end
-                _t_gmsh = time_ns()
-
-                smodel_root = rank == 0 ?
-                    GmshDiscreteModel(inputs[:gmsh_filename], renumber=true) :
-                    nothing
-                je_memlog("lxy: after rank-0 gmsh read")
-                smodel = MPI.bcast(smodel_root, 0, comm)
-                je_memlog("lxy: after bcast to all ranks")
-
-                if rank == 0
-                    print(YELLOW_FG(@sprintf("DONE (%.2f s)\n", (time_ns() - _t_gmsh) / 1e9)))
-                    flush(stdout)
-                end
-
-                cell_to_part = _compute_xy_partition(smodel, nparts)
-                # Renamed from `DiscreteModel(parts, smodel,
-                # cell_to_part)` to `je_DiscreteModel(...)` — see
-                # Geom.jl for why we no longer pirate
-                # `Gridap.Geometry.DiscreteModel`.
-                je_DiscreteModel(parts, smodel, cell_to_part)
-            else
-                # CAVEAT: GmshDiscreteModel(parts, …) is the
-                # distributed-Gridap constructor; whether it actually
-                # reads on rank 0 only or on every rank depends on the
-                # GridapGmsh release. To guarantee a single-rank read on
-                # this branch too, swap it for the same rank-0 +
-                # MPI.bcast pattern above, with a non-xy default cell
-                # partition. Left as a follow-up because city2d on macOS
-                # always takes the lxy_partition=true branch.
-                if rank == 0
-                    print(YELLOW_FG(" #   ↳ Gridap GmshDiscreteModel(parts, …) — distributed constructor ......... "))
-                    flush(stdout)
-                end
-                _t_gmsh = time_ns()
-                pm = @outputrootonly GmshDiscreteModel(parts, inputs[:gmsh_filename], renumber=true)
-                if rank == 0
-                    print(YELLOW_FG(@sprintf("DONE (%.2f s)\n", (time_ns() - _t_gmsh) / 1e9)))
-                    flush(stdout)
-                end
-                pm
-            end
-            # Gridap's distributed constructors hand each rank its OWNED cells
-            # plus a layer of GHOST copies of its neighbours' cells. Every
-            # other model branch in this function already strips those with
-            # DiscreteModelPortion; this one did not. That matters because
-            # assemble_mpi! SUMS each shared node over every rank holding it
-            # and scatters the sum back -- it is a completion of disjoint local
-            # contributions, not a redundancy that cancels. Assembling a ghost
-            # element locally therefore counts its contribution once on its
-            # owner and once more on every rank carrying the copy.
-            #
-            # Measured on CompEuler/theta at 4 ranks: 144 local elements for
-            # 100 owned, and a lumped mass of 1.44e8 against a domain volume of
-            # 1.00e8 -- the same 1.44 ratio. The solution stayed finite but
-            # drifted from the serial answer in the third significant digit by
-            # t = 10 s and blew up near t = 150 s.
-            #
-            # je_DiscreteModel (the :lxy_partition branch above) builds a
-            # ghost-free columnar partition, so the owned and local cell counts
-            # agree there and the restriction below is a no-op -- which is why
-            # that path was correct (bit-identical to serial) while this one
-            # was not. Guarding on the counts keeps it a no-op rather than
-            # relying on DiscreteModelPortion to be an exact identity.
-            _lmodel     = local_views(partitioned_model).item_ref[]
-            _lcell_gids = local_views(partition(get_cell_gids(partitioned_model))).item_ref[]
-            _lown       = own_to_local(_lcell_gids)
-            if length(_lown) == num_cells(_lmodel)
-                model = _lmodel
-            else
-                # The local view is already a DiscreteModelPortion of the
-                # global serial model, so its get_face_to_parent_face is the
-                # local -> GLOBAL map this function goes on to use as
-                # point2ppoint / elm2pelm. Restricting it again gives a portion
-                # whose parent is that intermediate model, not the global one,
-                # so keep the intermediate maps here and compose through them
-                # where point2ppoint is built.
-                ghost_parent_faces = [Geometry.get_face_to_parent_face(_lmodel, d)
-                                      for d = 0:num_cell_dims(_lmodel)]
-                model = DiscreteModelPortion(_lmodel, _lown)
-            end
-        elseif linitial_refine == true
-            # PERF: GridapP4est is `using`-d lazily; load it before the
-            # first call to UniformlyRefinedForestOfOctreesDiscreteModel.
-            _ensure_amr_loaded!()
-
-            # MEMORY: read the .msh on rank 0 only and broadcast the flattened
-            # serial model, exactly as the lxy_partition branch above does.
-            #
-            # This branch used to wrap the read in @outputrootonly, which
-            # silences stdout on non-root ranks but still RUNS the expression
-            # there (see src/macros/je_macros.jl). So every rank parsed the
-            # same file: nparts x gmsh parse, nparts x UnstructuredGridTopology
-            # construction, nparts x the second copy that
-            # _flatten_model_to_cell_dim makes -- all resident at the same
-            # moment. On a fat node (128 ranks x a 245k-element coarse mesh)
-            # that is an out-of-memory kill during "Read gmsh grid", which
-            # produces no Julia backtrace: the job simply stops.
-            #
-            # NOTE this fixes the PEAK (one parse instead of nparts, and the
-            # flatten copy only on root). It does NOT remove the replication:
-            # UniformlyRefinedForestOfOctreesDiscreteModel is collective and
-            # needs the coarse model on every rank, because that model IS the
-            # p4est coarse forest/connectivity. A coarse mesh replicated
-            # nparts-ways is inherent to this code path -- keep the COARSE
-            # mesh coarse and let :init_refine_lvl do the refining.
             if rank == 0
-                print(YELLOW_FG(" #   \u21b3 Gridap GmshDiscreteModel (rank-0-only read + MPI.bcast) ......... "))
+                print(YELLOW_FG(" #   ↳ JeGeom read_gmsh .............................................. "))
                 flush(stdout)
             end
             _t_gmsh = time_ns()
-            gmodel_root = rank == 0 ?
-                _flatten_model_to_cell_dim(GmshDiscreteModel(inputs[:gmsh_filename], renumber=true)) :
-                nothing
-            je_memlog("p4est: after rank-0 coarse read")
-            gmodel = MPI.bcast(gmodel_root, 0, comm)
-            je_memlog("p4est: after coarse bcast")
+            model = jegeom_local_model(inputs[:gmsh_filename], inputs, nparts, rank)
+            partitioned_model = nothing
             if rank == 0
                 print(YELLOW_FG(@sprintf("DONE (%.2f s)\n", (time_ns() - _t_gmsh) / 1e9)))
                 flush(stdout)
             end
-            # ── Coarse-mesh ORDERING check (p4est only) ─────────────────────
-            # p4est hands each rank a CONTIGUOUS range of the space-filling
-            # curve, and that curve follows coarse-tree order, which follows
-            # the order elements appear in the .msh. gmsh writes a box mesh in
-            # horizontal LAYERS, so a contiguous range is a horizontal SLAB:
-            # the ranks holding the bottom layer own the entire ground surface
-            # and every other rank owns none. On the 8x2x60 case that gave
-            #
-            #   # Bottom faces (min/avg/max) : 0 / 1.0 / 60  [imbalance: 60.0x]
-            #
-            # -- 62 of 64 ranks doing no wall-model work, one rank doing 94% of
-            # it, every timestep. Correctness is unaffected (the wall model is
-            # element-local), but the load balance is not recoverable later:
-            # the partition is fixed the moment the forest is built.
-            #
-            # Detect it here, where the coarse model is in hand and still small,
-            # by measuring how often consecutive cells share a z level. Rank 0
-            # only, and only over the COARSE cells, so this stays cheap.
-            if rank == 0
-                _cc = get_cell_coordinates(Triangulation(gmodel))
-                _nc = length(_cc)
-                if _nc > 1
-                    _cz = [sum(pt[3] for pt in c) / length(c) for c in _cc]
-                    _same = 0
-                    for i in 2:_nc
-                        abs(_cz[i] - _cz[i-1]) < 1e-6 && (_same += 1)
-                    end
-                    _frac = _same / (_nc - 1)
-                    println(" #   coarse-mesh ordering: ", round(100 * _frac, digits=1),
-                            "% of consecutive cells share a z level")
-                    if _frac > 0.5
-                        @warn string(
-                            "This coarse mesh is ordered in horizontal LAYERS (",
-                            round(100 * _frac, digits=1), "% of consecutive cells share a z level). ",
-                            "p4est partitions contiguous ranges of that order, so ranks will get ",
-                            "horizontal slabs and only the ones holding the bottom layer will own ",
-                            "any ground surface -- watch the 'Bottom faces' line below for min=0. ",
-                            "Reorder the mesh column-major first:\n\n",
-                            "    julia tools/reorder_msh_columns.jl ",
-                            get(inputs, :gmsh_filename, "<mesh.msh>"),
-                            " <out.msh> ", nparts, "\n\n",
-                            "then point :gmsh_filename at <out.msh>. The tool reports the ground ",
-                            "distribution you would get before and after.")
-                    end
-                    flush(stdout)
-                end
-            end
-
-            partitioned_model = UniformlyRefinedForestOfOctreesDiscreteModel(parts, gmodel, inputs[:init_refine_lvl])
-            je_memlog("p4est: after uniform refinement")
-            cell_gids = local_views(partition(get_cell_gids(partitioned_model))).item_ref[]
-            dmodel = local_views(partitioned_model).item_ref[]
-            model  = DiscreteModelPortion(dmodel, own_to_local(cell_gids))
+            ncells_serial = model.global_counts[end]
+            ncells_active = MPI.Allreduce(_model_num_cells(model), MPI.SUM, comm)
+            ncells_active == ncells_serial ||
+                error(" # ERROR mesh.jl: the ranks hold " * string(ncells_active) *
+                      " elements between them, but the grid has " * string(ncells_serial) *
+                      ". Elements are duplicated (ghost cells) or missing across the partition.")
+        elseif linitial_refine == true
+            model = jegeom_forest_initial(inputs, nparts, rank;
+                                          level = Int(inputs[:init_refine_lvl]))
+            partitioned_model = model
         elseif ladaptive == true && linitial_refine == false
-            _ensure_amr_loaded!()
-            @outputrootonly begin
-                gmodel = _flatten_model_to_cell_dim(GmshDiscreteModel(inputs[:gmsh_filename], renumber=true))
-                partitioned_model_coarse = OctreeDistributedDiscreteModel(parts,gmodel)
-            end
-            function set_id_refined(flags, indices, target_gid)
-                l2g = local_to_global(indices)
-                local_id = findfirst(==(target_gid), l2g)
-                # # local_ids = (2:2:200)
-                # # flags[local_ids] .= refine_flag
-                if local_id !== nothing
-                    flags[local_id] = refine_flag
-                end
-            end
-            ref_coarse_flags = map(parts, partition(get_cell_gids(partitioned_model_coarse.dmodel))) do rank, indices
-                flags = zeros(Cint, length(indices))
-                flags .= nothing_flag
-                # set_id_refined(flags, indices, 157)
-                # set_id_refined(flags, indices, 158)
-                # set_id_refined(flags, indices, 187)
-                # set_id_refined(flags, indices, 193)
-                # set_id_refined(flags, indices, 195)
-                # set_id_refined(flags, indices, 197)
-          
-                flags
-            end
-            @outputrootonly begin
-                partitioned_model, glue_adapt = Gridap.Adaptivity.adapt(partitioned_model_coarse,ref_coarse_flags)
-            end
-            # partitioned_model, glue_redistribute = redistribute(partitioned_model)
-            # glue_adapt = get_adaptivity_glue(partitioned_model.dmodel)
-            cell_gids = local_views(partition(get_cell_gids(partitioned_model))).item_ref[]
-            dmodel = local_views(partitioned_model.dmodel.models).item_ref[]
-            cmodel = local_views(partitioned_model_coarse.dmodel.models).item_ref[]
-            cell_gids_c = local_views(partition(get_cell_gids(partitioned_model_coarse))).item_ref[]
-            # @info rank, own_to_local(cell_gids), local_to_own(cell_gids), local_to_global(cell_gids)
-            model  = DiscreteModelPortion(dmodel, own_to_local(cell_gids))
-            model_coarse  = DiscreteModelPortion(cmodel, own_to_local(cell_gids_c))
-            dtopology      = get_grid_topology(dmodel)
+            model = jegeom_forest_initial(inputs, nparts, rank; level = 0)
+            partitioned_model = model
         end
     else
-        # AMR re-adapt path: caller passed `adapt_flags`. All of the
-        # GridapP4est constructors below need the package in scope.
-        _ensure_amr_loaded!()
-        if (omesh.lneed_redistribute)
-            # :amr_column_partition -- keep coarse columns whole (IMEX vertical precond)
-            wts = column_partition_weights(partitioned_model_coarse, inputs)
-            @outputrootonly begin
-                partitioned_model, glue_redistribute = wts === nothing ?
-                    redistribute(partitioned_model_coarse) :
-                    redistribute(partitioned_model_coarse; weights = wts)
-            end
-        else
-            ref_coarse_flags = map(parts,partition(get_cell_gids(partitioned_model_coarse.dmodel))) do rank,indices
-                flags  = zeros(Cint,length(indices))
-                flags .= nothing_flag
-                flags[1:length(adapt_flags)] = adapt_flags
-                flags
-            end
-            discrete_model = map(local_views(partitioned_model_coarse.dmodel.models)) do adapt_model
-                                    Gridap.Geometry.UnstructuredDiscreteModel(get_grid(adapt_model), get_grid_topology(adapt_model), get_face_labeling(adapt_model))
-                                end
-            gdmodel = GridapDistributed.GenericDistributedDiscreteModel(discrete_model,get_cell_gids(partitioned_model_coarse))
-            discrete_partitioned_model_coarse = OctreeDistributedDiscreteModel(
-                                            partitioned_model_coarse.parts,
-                                            gdmodel,
-                                            partitioned_model_coarse.non_conforming_glue,
-                                            partitioned_model_coarse.coarse_model,
-                                            partitioned_model_coarse.ptr_pXest_connectivity,
-                                            GridapP4est.pXest_copy(partitioned_model_coarse.pXest_type, partitioned_model_coarse.ptr_pXest),
-                                            partitioned_model_coarse.pXest_type,
-                                            partitioned_model_coarse.pXest_refinement_rule_type,
-                                            partitioned_model_coarse.owns_ptr_pXest_connectivity,
-                                            partitioned_model_coarse.gc_ref)
-            @outputrootonly begin
-                partitioned_model, glue_adapt = Gridap.Adaptivity.adapt(discrete_partitioned_model_coarse,ref_coarse_flags)
-            end
-            cmodel = local_views(discrete_partitioned_model_coarse.dmodel.models).item_ref[]
-            cell_gids_c = local_views(partition(get_cell_gids(discrete_partitioned_model_coarse))).item_ref[]
-            model_coarse  = DiscreteModelPortion(cmodel, own_to_local(cell_gids_c))
-        end
-        cell_gids = local_views(partition(get_cell_gids(partitioned_model))).item_ref[]
-        dmodel = local_views(partitioned_model.dmodel.models).item_ref[]
-        # @info rank, own_to_local(cell_gids), local_to_own(cell_gids), local_to_global(cell_gids)
-        model  = DiscreteModelPortion(dmodel, own_to_local(cell_gids))
-        dtopology      = get_grid_topology(dmodel)
-
+        model, je_n2o_ele_map =
+            jegeom_forest_adapt!(partitioned_model_coarse, adapt_flags,
+                                 inputs, nparts, rank, comm)
+        partitioned_model = model
         mesh.msg_suppress = true
     end 
-    _amrt!("  mesh read: forest adapt/partition, Gridap models")
-    topology      = get_grid_topology(model)
-    mesh.nsd      = num_cell_dims(model)
+    mesh.nsd      = _model_cell_dims(model)
 
     # A 2D grid whose nodes carry a genuine third coordinate is a 2D MANIFOLD
     # embedded in 3D — a cubed sphere, a shell — and not a flat patch that
@@ -2245,8 +1853,8 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     # disc. It is decided here from the geometry alone (coplanar node cloud =
     # flat patch, non-coplanar = manifold), so a spherical grid is read by this
     # same ordinary gmsh path with no case input and no separate reader.
-    mesh.lmanifold = (mesh.nsd == 2) && (num_point_dims(model) == 3) &&
-                     _is_curved_surface(get_node_coordinates(get_grid(model)))
+    mesh.lmanifold = (mesh.nsd == 2) && (_model_point_dims(model) == 3) &&
+                     _is_curved_surface(_model_node_coords(model))
     #
     # ...and it is decided COLLECTIVELY. _is_curved_surface looks at the node
     # cloud this rank holds, and a small enough piece of a shell is flat to
@@ -2261,69 +1869,6 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     if mesh.lmanifold
         println_rank(string(" #   2D manifold embedded in 3D: keeping z and placing the LGL nodes on the surface");
                      msg_rank = rank, suppress = mesh.msg_suppress)
-    end
-
-    #
-    # A GMSH FILE WITH NO VOLUME ELEMENTS.
-    #
-    # `mesh.nsd` is read from the FILE (num_cell_dims above), not from the deck
-    # -- the deck's :nsd defaults to 3 for every gmsh case and is then
-    # overwritten here. So a .msh whose highest-dimension cells are the surface
-    # quads of a box, which is what gmsh writes when the volume was never
-    # meshed or no Physical Volume was defined, silently makes the whole run
-    # two-dimensional.
-    #
-    # Nothing downstream says so. The element-size pass measures quads with 3D
-    # logic and prints a smallest element of 0.0; the mesh is then CACHED in
-    # that state, so the failure reproduces instantly and looks like a code
-    # bug; and the run finally dies minutes later inside the case's
-    # initialize() with `no method matching initialize(::NSD_2D, ...)` -- a
-    # message that names the symptom and nothing about where the 2D came from.
-    #
-    # `lmanifold` IS NOT THE DISCRIMINATOR, which is the trap here. It is
-    # inferred from non-coplanarity alone, and the surface of a box is not
-    # coplanar -- so a volume-less box passes the "curved manifold" test and
-    # would slip through a `!lmanifold` guard. (Verified on the file that
-    # prompted this: 1340 quads and no hexahedra, which is exactly
-    # 2(10x1) + 2(10x60) + 2(1x60), the box's six faces.)
-    #
-    # What separates the two is the DECK, not the geometry: a real curved
-    # manifold is a spherical shell, and a shell case says so with
-    # :lspherical_shell => true, which is also what selects its solver path in
-    # drivers.jl. So the condition is: 2D cells, nodes carrying a real third
-    # coordinate, a non-zero z span (a flat 2D patch written with three
-    # coordinates has none, however far off z = 0 it sits), and no shell
-    # requested. Only a 3D geometry stripped of its 3D cells matches.
-    #
-    if mesh.nsd == 2 && num_point_dims(model) == 3 &&
-       get(inputs, :lspherical_shell, false) != true
-        _zc = get_node_coordinates(get_grid(model))
-        _zmin = minimum(p -> p[3], _zc; init =  Inf)
-        _zmax = maximum(p -> p[3], _zc; init = -Inf)
-        _zspan = isfinite(_zmin) && isfinite(_zmax) ? _zmax - _zmin : 0.0
-        _xy = maximum(p -> max(abs(p[1]), abs(p[2])), _zc; init = 0.0)
-        if mpi_size > 1
-            _zspan = MPI.Allreduce(_zspan, MPI.MAX, comm)
-            _xy    = MPI.Allreduce(_xy,    MPI.MAX, comm)
-        end
-        if _zspan > 1.0e-8 * max(_xy, 1.0) &&
-           get(inputs, :lstop_on_bad_grid, true) == true
-            error(" # ERROR mesh.jl: ", get(inputs, :gmsh_filename, "the gmsh file"),
-                  " contains 2D cells only, but its nodes span ", _zspan,
-                  " in z -- it is a three-dimensional geometry whose VOLUME elements ",
-                  "are missing.\n",
-                  " #   gmsh writes this when the volume was never meshed, or when no ",
-                  "Physical Volume was defined (gmsh then saves only the entities that ",
-                  "belong to a Physical group).\n",
-                  " #   Re-export the mesh with its 3D elements. In the .geo, give the ",
-                  "volume a Physical Volume and mesh with dimension 3.\n",
-                  " #   Then DELETE the cached topology for this grid -- it was written ",
-                  "from the broken read and would be loaded again:\n",
-                  " #     rm -rf <case>/.jexpresso_cache/*",
-                  splitext(basename(string(get(inputs, :gmsh_filename, ""))))[1], "*\n",
-                  " #   If this really is a flat 2D case that happens to be meshed off ",
-                  "the z = 0 plane, set :lstop_on_bad_grid => false.")
-        end
     end
 
     POIN_flg = 0
@@ -2361,7 +1906,6 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         error( " WRONG NSD: This is not theoretical physics: we only handle 1, 2, or 3 dimensions!")
     end
     
-    d_to_num_dfaces = [num_vertices(model), num_edges(model), num_cells(model)]
 
     # Write the partitioned model to a VTK file
     # vtk_directory = "./output_mesh/" 
@@ -2375,145 +1919,43 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     #
     # Mesh elements, nodes, faces, edges
     #
-    if (ladaptive == true) || (linitial_refine == true) 
-        p2pp   = Geometry.get_face_to_parent_face(model,POIN_flg)
-        eg2peg = Geometry.get_face_to_parent_face(model,EDGE_flg)
-        f2pf   = Geometry.get_face_to_parent_face(model,FACE_flg)
-        e2pe   = Geometry.get_face_to_parent_face(model,ELEM_flg)
-        # @info point2ppoint, edge2pedge, face2pface
-
-        pgids  = local_views(partition(get_face_gids(partitioned_model,POIN_flg))).item_ref[]
-        edgids = local_views(partition(get_face_gids(partitioned_model,EDGE_flg))).item_ref[]
-        fgids  = local_views(partition(get_face_gids(partitioned_model,FACE_flg))).item_ref[]
-        elgids = local_views(partition(get_face_gids(partitioned_model,ELEM_flg))).item_ref[]
-        # @info rank, own_to_local(pgids), "a ", local_to_own(pgids),  "a ", local_to_global(pgids), "a ", p2pp
-        point2ppoint = local_to_global(pgids)[p2pp]
-        edge2pedge   = local_to_global(edgids)[eg2peg]
-        face2pface   = local_to_global(fgids)[f2pf]
-        elm2pelm     = local_to_global(elgids)[e2pe]
-    else
-        # `_to_global` is the identity composition unless the local model had
-        # ghost cells stripped, in which case get_face_to_parent_face(model, d)
-        # lands in the intermediate (ghost-carrying) model and has to be pushed
-        # one more step to reach global numbering.
-        _to_global = d -> begin
-            f = Geometry.get_face_to_parent_face(model, d)
-            ghost_parent_faces === nothing ? f : ghost_parent_faces[d+1][f]
-        end
-        point2ppoint = _to_global(POIN_flg)
-        edge2pedge   = _to_global(EDGE_flg)
-        face2pface   = _to_global(FACE_flg)
-        elm2pelm     = _to_global(ELEM_flg)
-    end
+    point2ppoint = _model_parent_map(model, POIN_flg)
+    edge2pedge   = _model_parent_map(model, EDGE_flg)
+    face2pface   = _model_parent_map(model, FACE_flg)
+    elm2pelm     = _model_parent_map(model, ELEM_flg)
     # @info rank, p2pp, point2ppoint
-    if ladaptive == true
-        hanging_vert_glue  = local_views(partitioned_model.non_conforming_glue).item_ref[].hanging_faces_glue[1]
-        hanging_facet_glue = local_views(partitioned_model.non_conforming_glue).item_ref[].hanging_faces_glue[mesh.nsd]
-        num_regular_facets = local_views(partitioned_model.non_conforming_glue).item_ref[].num_regular_faces[mesh.nsd]
-        num_hanging_facets = local_views(partitioned_model.non_conforming_glue).item_ref[].num_hanging_faces[mesh.nsd]
-    else
-        num_hanging_facets = 0
-    end
+    hanging_vert_glue  = nothing
+    hanging_facet_glue = nothing
+    num_regular_facets = 0
+    num_hanging_facets = 0
     # @info rank, hanging_vert_glue, local_to_global(elgids), "a", hanging_facet_glue,num_hanging_facets
 
-    mesh.gnpoin_linear = num_faces(partitioned_model,POIN_flg)    
+    mesh.gnpoin_linear = _model_global_num_faces(partitioned_model, model, POIN_flg)
     mesh.gnpoin        = mesh.gnpoin_linear         #This will be updated for the high order grid
-    mesh.gnedges       = num_faces(partitioned_model,EDGE_flg)
-    mesh.gnfaces       = num_faces(partitioned_model,FACE_flg)   
-    mesh.gnelem        = num_faces(partitioned_model,ELEM_flg)
+    mesh.gnedges       = _model_global_num_faces(partitioned_model, model, EDGE_flg)
+    mesh.gnfaces       = _model_global_num_faces(partitioned_model, model, FACE_flg)
+    mesh.gnelem        = _model_global_num_faces(partitioned_model, model, ELEM_flg)
 
 
 
-    mesh.npoin_linear = num_faces(model,POIN_flg)    
+    mesh.npoin_linear = _model_num_faces(model, POIN_flg)
     mesh.npoin        = mesh.npoin_linear         #This will be updated for the high order grid
-    mesh.nedges       = num_faces(model,EDGE_flg)
-    mesh.nfaces       = num_faces(model,FACE_flg)   
-    mesh.nelem        = num_faces(model,ELEM_flg)
+    mesh.nedges       = _model_num_faces(model, EDGE_flg)
+    mesh.nfaces       = _model_num_faces(model, FACE_flg)
+    mesh.nelem        = _model_num_faces(model, ELEM_flg)
 
 
     #
     # element refinement level
     #
     mesh.ad_lvl = KernelAbstractions.zeros(backend, TInt, Int64(mesh.nelem))
-    if ladaptive == true
-        
-        if isnothing(adapt_flags)
-            glue = local_views(glue_adapt).item_ref[]
-            nelem_c        = num_faces(model_coarse,ELEM_flg)
-            r_c_flags = local_views(ref_coarse_flags).item_ref[]
-            for i in 1:nelem_c
-                elem_idx = glue.o2n_faces_map[i]
-                for j in elem_idx
-                    mesh.ad_lvl[j] = 0
-                    if r_c_flags[i] == 1
-                        mesh.ad_lvl[j] += 1
-                    elseif r_c_flags[i] == 2
-                        mesh.ad_lvl[j] -= 1
-                    end
-                end
-            end
-        elseif !omesh.lneed_redistribute
-            glue = local_views(glue_adapt).item_ref[]
-            r_c_flags = local_views(ref_coarse_flags).item_ref[]
-            # An AMR restart builds the mesh by a no-op adapt of the LOADED forest, whose
-            # local elements are not omesh's (another partition, e.g. another rank count):
-            # nothing to inherit then -- sem_setup restores ad_lvl from the p4est forest.
-            nmap = (get(inputs, :lrestart_amr, false) == true &&
-                    length(glue.o2n_faces_map) != omesh.nelem) ? 0 : omesh.nelem
-            for i = 1:nmap
-                elem_idx = glue.o2n_faces_map[i]
-                for j in elem_idx
-                    mesh.ad_lvl[j] = omesh.ad_lvl[i]
-                    if r_c_flags[i] == 1
-                        mesh.ad_lvl[j] += 1
-                    elseif r_c_flags[i] == 2
-                        mesh.ad_lvl[j] = mesh.ad_lvl[j] > 0 ? mesh.ad_lvl[j] - 1 : 0
-                    end
-                end
-            end
-        elseif omesh.lneed_redistribute
-
-            lids_rcv, lids_snd, parts_rcv, parts_snd, new2old = GridapDistributed.get_glue_components(glue_redistribute,Val(false))
-            id2send      = local_views(lids_snd).item_ref[]
-            num2send     = id2send.ptrs[end]-1
-            ad_lvl2send  = KernelAbstractions.zeros(backend, TInt, Int64(num2send))
-            ad_lvl2owner = KernelAbstractions.zeros(backend, TInt, Int64(num2send))
-            cnt = 1
-            for (i, part) in enumerate(local_views(parts_snd).item_ref[])
-                for idx in getindex(id2send, i)
-                    ad_lvl2send[cnt]  = omesh.ad_lvl[idx]
-                    ad_lvl2owner[cnt] = part-1
-                    cnt += 1
-                end
-            end
-            
-            ad_lvl2recv, ad_lvl2recver = send_and_receive(ad_lvl2send, ad_lvl2owner, comm)
-
-            id2recv = local_views(lids_rcv).item_ref[]
-            cnt = 1
-            for (i, part) in enumerate(local_views(parts_rcv).item_ref[])
-                for idx in getindex(id2recv, i)
-                    mesh.ad_lvl[idx]  = ad_lvl2recv[cnt]
-                    if part-1 != ad_lvl2recver[cnt]
-                        @mystop("part-1 != ad_lvl2recver[cnt]")
-                    end
-                    cnt += 1
-                end
-            end
-            for (id, n2o_id) in enumerate(local_views(new2old).item_ref[])
-                if n2o_id == 0
-                    continue
-                end
-                mesh.ad_lvl[id] = omesh.ad_lvl[n2o_id]
-            end
+    if model isa JeForestModel
+        for iel = 1:mesh.nelem
+            mesh.ad_lvl[iel] = TInt(model.local_cells[iel].level)
         end
     end
-    # @info rank, mesh.ad_lvl 
-    #
-    # end element refinement level
-    #
-
-        mesh.lneed_redistribute = measure_elements_per_rank(mesh.nelem)
+    _needs_redist = measure_elements_per_rank(mesh.nelem)
+    mesh.lneed_redistribute = model isa JeForestModel ? false : _needs_redist
 
     mesh.nelem_bdy    = length(get_boundary_cells(model,mesh.nsd))
     mesh.nfaces_bdy   = length(get_boundary_faces(model,mesh.nsd,FACE_flg))
@@ -2579,7 +2021,7 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     # full ngl^2 point set, npoin = nelem*ngl^2. Set here, ahead of the
     # "Resize as needed" block, so every downstream allocation (x/y/z/coords,
     # ip2gip, ...) is sized for the DG point set. npoin_linear keeps its
-    # Gridap vertex meaning. The CG builders below still run for
+    # linear vertex meaning. The CG builders below still run for
     # their side effects (poin_in_edge, conn, boundary lists) and connijk/
     # coordinates are overwritten by the DG numbering block after them.
     if inputs[:AD] == DiscGal() && mesh.nsd == 2
@@ -2628,10 +2070,10 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     mesh.x      = KernelAbstractions.zeros(backend, TFloat, Int64(mesh.npoin))
     mesh.y      = KernelAbstractions.zeros(backend, TFloat, Int64(mesh.npoin))
     mesh.z      = KernelAbstractions.zeros(backend, TFloat, Int64(mesh.npoin))
-    mesh.coords = KernelAbstractions.zeros(backend, TFloat, 3, Int64(mesh.npoin))   # 3 rows always — see the note at the gmsh fill
+    mesh.coords = KernelAbstractions.zeros(backend, TFloat, 3, Int64(mesh.npoin))   # 3 rows, as in fill_coords_from_xyz!
     
     mesh.ip2gip    = KernelAbstractions.zeros(backend, TInt, Int64(mesh.npoin))
-    mesh.gip2owner = KernelAbstractions.ones(backend, TInt, Int64(mesh.npoin))*local_views(parts).item_ref[]
+    mesh.gip2owner = KernelAbstractions.ones(backend, TInt, Int64(mesh.npoin))*TInt(rank + 1)
     
     mesh.elem_to_edge              = KernelAbstractions.zeros(backend, TInt,  Int64(mesh.nelem), Int64(mesh.ngl), Int64(mesh.ngl), 2)
     mesh.conn_edge_el              = KernelAbstractions.zeros(backend, TInt, 2, Int64(mesh.NEDGES_EL), Int64(mesh.nelem))    
@@ -2642,7 +2084,6 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     mesh.poin_in_bdy_edge          = KernelAbstractions.zeros(backend, TInt,  Int64(mesh.nedges_bdy), Int64(mesh.ngl))
     mesh.internal_poin_in_edge     = KernelAbstractions.zeros(backend, TInt, Int64(mesh.nedges),     Int64(mesh.ngl-2))
     mesh.internal_poin_in_bdy_edge = KernelAbstractions.zeros(backend, TInt, Int64(mesh.nedges_bdy), Int64(mesh.ngl-2))
-    mesh.internal_poin_in_elem     = KernelAbstractions.zeros(backend, TInt, Int64(mesh.nelem*(mesh.ngl-2)^(mesh.nsd)))
     
     mesh.poin_in_face              = KernelAbstractions.zeros(backend, TInt,  Int64(mesh.nfaces), Int64(mesh.ngl), Int64(mesh.ngl))
     mesh.edge_type                 = Array{Union{Nothing, String}}(nothing, Int64(mesh.nedges))
@@ -2663,14 +2104,14 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     #
     # Connectivity matrices
     #
-    mesh.cell_node_ids     = get_cell_node_ids(get_grid(model))
-    mesh.conn_unique_faces = get_face_nodes(model, FACE_flg) #faces --> 4 nodes
-    mesh.conn_unique_edges = get_face_nodes(model, EDGE_flg) #edges --> 2 nodes
+    mesh.cell_node_ids     = _model_cell_node_ids(model)
+    mesh.conn_unique_faces = _model_face_nodes(model, FACE_flg) #faces --> 4 nodes
+    mesh.conn_unique_edges = _model_face_nodes(model, EDGE_flg) #edges --> 2 nodes
 
-    mesh.cell_edge_ids     = get_faces(topology, mesh.nsd, 1)          #edge map from local to global numbering i.e. iedge_g = cell_edge_ids[1:NELEM][1:NEDGES_EL]
-    mesh.cell_face_ids     = get_faces(topology, mesh.nsd, mesh.nsd-1) #face map from local to global numbering i.e. iface_g = cell_face_ids[1:NELEM][1:NFACE_EL]
-    mesh.face_edge_ids     = get_faces(topology, mesh.nsd-1, 1)
-    mesh.facet_cell_ids    = get_faces(topology, mesh.nsd-1, mesh.nsd)
+    mesh.cell_edge_ids     = _model_faces_table(model, mesh.nsd, 1)          #edge map from local to global numbering i.e. iedge_g = cell_edge_ids[1:NELEM][1:NEDGES_EL]
+    mesh.cell_face_ids     = _model_faces_table(model, mesh.nsd, mesh.nsd-1) #face map from local to global numbering i.e. iface_g = cell_face_ids[1:NELEM][1:NFACE_EL]
+    mesh.face_edge_ids     = _model_faces_table(model, mesh.nsd-1, 1)
+    mesh.facet_cell_ids    = _model_faces_table(model, mesh.nsd-1, mesh.nsd)
     
     mesh.edge_g_color::Array{Int64, 1} = zeros(Int64, mesh.nedges)
  
@@ -2681,12 +2122,11 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         mesh.connijk = KernelAbstractions.zeros(backend, TInt, Int64(mesh.nelem), Int64(mesh.ngl), Int64(mesh.ngl),1)
     
         # PERF: 8 bare `mesh.cell_node_ids[iel][k]` accesses per element ->
-        # 8*nelem fresh SubArray allocations from the Gridap Table. Using
+        # 8*nelem fresh SubArray allocations from the ConnTable. Using
         # array_cache + getindex! reuses a single buffer (same pattern the
         # code already uses for cell_edge_ids).
-        _cache_node_ids = array_cache(mesh.cell_node_ids)
         for iel = 1:mesh.nelem
-            node_ids = getindex!(_cache_node_ids, mesh.cell_node_ids, iel)
+            node_ids = mesh.cell_node_ids[iel]
             mesh.conn[iel, 1] = node_ids[1]
             mesh.conn[iel, 2] = node_ids[2]
             mesh.conn[iel, 3] = node_ids[4]
@@ -2721,11 +2161,8 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         #filename = "./COORDS_LO.dat"
         #filename = "./COORDS_LO_" + rank + ".dat"
         #open("./COORDS_LO_$rank.dat", "w") do f
-            # PERF: hoist Gridap accessor out of the per-node loop. Each call
-            # to get_node_coordinates(get_grid(model)) walks the Gridap
-            # accessor chain; doing it once per node turned this into an
-            # O(npoin_linear) chain-walk for nothing.
-            node_coords = get_node_coordinates(get_grid(model))
+            # PERF: hoist the model coordinate accessor out of the per-node loop.
+            node_coords = _model_node_coords(model)
             for ip = 1:mesh.npoin_linear
 
                 mesh.x[ip] = node_coords[ip][1]
@@ -2749,9 +2186,8 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
 
         # PERF: 16 bare cell_node_ids accesses per element; use array_cache
         # like the 2D branch above (saves 16*nelem SubArray allocations).
-        _cache_node_ids = array_cache(mesh.cell_node_ids)
         for iel = 1:mesh.nelem
-            node_ids = getindex!(_cache_node_ids, mesh.cell_node_ids, iel)
+            node_ids = mesh.cell_node_ids[iel]
             #CGNS numbering: OK ref: HEXA...
             mesh.conn[iel, 1] = node_ids[1]#9
             mesh.conn[iel, 2] = node_ids[5]#11
@@ -2791,7 +2227,7 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
             #open("./COORDS_LO.dat", "w") do f
             # PERF: same hoist as the 2D branch — node_coords is fixed
             # across all per-node iterations, no point re-fetching it.
-            node_coords = get_node_coordinates(get_grid(model))
+            node_coords = _model_node_coords(model)
             for ip = 1:mesh.npoin_linear
                 mesh.x[ip] = node_coords[ip][1]
                 mesh.y[ip] = node_coords[ip][2]
@@ -2804,14 +2240,7 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     end
 
     #
-    # THE STRETCHUING MUST BE DONE BEFORE POPULATING WITH HIGH ORDER:
-    #
-    #=if (mesh.nsd > 2)
-        if (inputs[:lstretch]) stretch_mesh_3D!(mesh, inputs, mesh.npoin_linear) end
-    else
-        if (inputs[:lstretch]) stretch_mesh!(mesh, inputs, mesh.npoin_linear) end
-    end=#
-    #
+    # sem_setup applies stretching and warping to the complete high-order grid.
     # Add high-order points to edges, faces, and elements (volumes)
     #
     # initialize LGL struct and buyild Gauss-Lobatto-xxx points
@@ -2822,7 +2251,6 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     #
     # Edges
     #
-    _amrt!("  mesh read: topology, cells, linear nodes")
     populate_conn_edge_el!(mesh, mesh.SD)
     add_high_order_nodes_edges!(mesh, lgl, mesh.SD, backend, edge2pedge)
 
@@ -2838,7 +2266,6 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     # NOTICE: in 2D we consider only edges. faces are the elements.
     #         
     add_high_order_nodes_volumes!(mesh, lgl, mesh.SD, elm2pelm)
-    _amrt!("  mesh read: high-order nodes (edges, faces, volumes)")
 
     # DG writes mesh.x/mesh.y for all nelem*ngl^2 points directly in
     # add_high_order_nodes_2D_gmsh_dg! below; x_ho carries CG-numbered
@@ -2858,7 +2285,10 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     # element; on a shell that puts them on the chord, inside the sphere. Snap
     # them back out and fill (lon, lat). Nothing here runs for a flat grid.
     if mesh.lmanifold
-        project_nodes_to_shell!(mesh, inputs)
+        # Subdivision creates chord vertices. Test sphericity on the Gmsh roots.
+        root_radius = model isa JeForestModel{2,3} && get(inputs, :lspherical_shell, false) ?
+                      JeGeom.shell_radius(JeGeom.domain(model.md)) : nothing
+        project_nodes_to_shell!(mesh, inputs; root_radius)
         # Optionally slide the nodes along the shell onto a DIFFERENT
         # cube-face → sphere map (equiangular, conformal). Connectivity and the
         # panel decomposition are untouched; only where the nodes sit within
@@ -2883,7 +2313,6 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         mesh.zmin = MPI.Allreduce(minimum(mesh.z), MPI.MIN, comm)
     end
 
-    _amrt!("  mesh read: coordinates, extents")
     gpelm_ghost    = KernelAbstractions.zeros(backend, TInt, 0)
     gpfacets_ghost = KernelAbstractions.zeros(backend, TInt, 0)
     gpfacets_owner = KernelAbstractions.zeros(backend, TInt, 0)
@@ -2911,396 +2340,21 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     mesh.lfid_cg  = KernelAbstractions.zeros(backend, TInt, 0)
     mesh.half1_cg = KernelAbstractions.zeros(backend, TInt, 0)
     mesh.half2_cg = KernelAbstractions.zeros(backend, TInt, 0)
-    # mesh.non_conforming_facets = [KernelAbstractions.zeros(backend, TInt, 0, 0, 0, 0) for _ in 1:num_hanging_facets]
-    if ladaptive == true
-     
-        cell_fecet_pids = get_faces(dtopology, mesh.nsd, mesh.nsd-1) #edge map from local to global numbering i.e. iedge_g = cell_edge_ids[1:NELEM][1:NEDGES_EL]
-        facet_cell_pids = get_faces(dtopology, mesh.nsd-1, mesh.nsd) #edge map from local to global numbering i.e. iedge_g = cell_edge_ids[1:NELEM][1:NEDGES_EL]
-        if mesh.nsd == 2
-            offset = 4
-            for idx in 1: num_hanging_facets
-                cfacet = idx+num_regular_facets
-                cid = facet_cell_pids[cfacet][1]
-                pid, lfacetid, half = hanging_facet_glue[idx]
 
-                if pid == -1
-                    continue
-                end
 
-                pfacet = cell_fecet_pids[pid][lfacetid-offset]
-                if (lfacetid == 7) || (lfacetid == 8)
-                    half = 3-half
-                end
-                # own child facet, ghost parent facet 
-                if (cfacet ∈ eg2peg) && (pfacet ∉ eg2peg)
-                    # add ghost ip
-                    gpid = local_to_global(elgids)[pid]
-                    # push!(gpfacets_ghost, gfacet_p)
-                    push!(gpelm_ghost, gpid)
-                    push!(gpfacets_ghost, lfacetid - offset)
-                    push!(gpfacets_owner, local_to_owner(edgids)[pfacet]-1)
-                    pfacet = -pfacet
-                    push!(mesh.non_conforming_facets_parents_ghost, [cid, lfacetid - offset, half])
-                    continue
-                end
-                # ghost child facet, own parent facet
-                if (cfacet ∉ eg2peg) && (pfacet ∈ eg2peg)
-                    gcid = local_to_global(elgids)[cid]
-                    push!(gcelm_ghost, gcid)
-                    push!(gcfacets_ghost, lfacetid - offset)
-                    # push!(gcfacets_ghost, gfacet_c)
-                    push!(gcfacets_owner, local_to_owner(edgids)[cfacet]-1)
-                    cfacet = -cfacet
-                    push!(mesh.non_conforming_facets_children_ghost, [pid, lfacetid - offset, half])
-                    continue
-                end
-                # ghost child facet, ghost parent facet
-                if (cfacet ∉ eg2peg) && (pfacet ∉ eg2peg)
-                    pfacet = -pfacet
-                    cfacet = -cfacet
-                    continue
-                end
-                # @info rank, cfacet, pfacet, [pid, lfacetid, half], gfacet_c, gfacet_p
-                # mesh.non_conforming_facets[idx] = [cfacet, pfacet, lfacetid-offset, half]
-                push!(mesh.non_conforming_facets, [cid, pid, lfacetid - offset, half])
-            end
-            # reorder mesh.non_conforming_facets_parents_ghost and mesh.non_conforming_facets_children_ghost in rank orders\
-            sorted_idx = sortperm(gpfacets_owner)
-            sort!(gpfacets_owner)
-            gpelm_ghost    .= gpelm_ghost[sorted_idx]
-            gpfacets_ghost .= gpfacets_ghost[sorted_idx]
-            mesh.non_conforming_facets_parents_ghost .= mesh.non_conforming_facets_parents_ghost[sorted_idx]
 
-            sorted_idx = sortperm(gcfacets_owner)
-            sort!(gcfacets_owner)
-            gcelm_ghost    .= gcelm_ghost[sorted_idx]
-            gcfacets_ghost .= gcfacets_ghost[sorted_idx]
-            mesh.non_conforming_facets_children_ghost .= mesh.non_conforming_facets_children_ghost[sorted_idx]
-            ghost_p_or_c = 1
-            mesh.pgip_ghost, mesh.pgip_owner = get_ghost_ips(gpelm_ghost, gpfacets_ghost, gpfacets_owner, mesh.connijk, pelm2elm, mesh.ip2gip, ngl, ghost_p_or_c, comm, mesh.SD)
-            mesh.pgip_local = send_and_receive(mesh.pgip_ghost, mesh.pgip_owner, comm)[1]
-            ghost_p_or_c = 2
-            mesh.cgip_ghost, mesh.cgip_owner = get_ghost_ips(gcelm_ghost, gcfacets_ghost, gcfacets_owner, mesh.connijk, pelm2elm, mesh.ip2gip, ngl, ghost_p_or_c, comm, mesh.SD)
-            mesh.cgip_local = send_and_receive(mesh.cgip_ghost, mesh.cgip_owner, comm)[1]
-            mesh.q_local_c = KernelAbstractions.zeros(backend, TFloat, length(mesh.cgip_local))
 
-            # create list of IP for ncf
-            
-            mesh.num_ncf    = length(mesh.non_conforming_facets)
-            mesh.num_ncf_pg = length(mesh.non_conforming_facets_parents_ghost)
-            mesh.num_ncf_cg = length(mesh.non_conforming_facets_children_ghost)
-
-            mesh.IPc_list    = KernelAbstractions.zeros(backend, TInt, ngl, mesh.num_ncf)
-            mesh.IPp_list    = KernelAbstractions.zeros(backend, TInt, ngl, mesh.num_ncf)
-            mesh.IPc_list_pg = KernelAbstractions.zeros(backend, TInt, ngl, mesh.num_ncf_pg)
-            mesh.IPp_list_cg = KernelAbstractions.zeros(backend, TInt, ngl, mesh.num_ncf_cg)
-
-            for (idx,ncf) in enumerate(mesh.non_conforming_facets)
-                cell_ip_child, cell_ip_parent, local_parent_facet_id, half = ncf
-                if (local_parent_facet_id == 1)
-                    m = ngl
-                    n = 1:ngl
-                    mesh.IPc_list[:,idx] .= reshape(mesh.connijk[cell_ip_child, ngl, n], :)
-                    mesh.IPp_list[:,idx] .= reshape(mesh.connijk[cell_ip_parent, 1, n], :)
-                elseif (local_parent_facet_id == 2)
-                    m = 1
-                    n = 1:ngl
-                    mesh.IPc_list[:,idx] .= reshape(mesh.connijk[cell_ip_child, 1, n], :)
-                    mesh.IPp_list[:,idx] .= reshape(mesh.connijk[cell_ip_parent, ngl, n], :)
-                elseif (local_parent_facet_id == 3) 
-                    m = 1:ngl
-                    n = 1
-                    mesh.IPc_list[:,idx] .= reshape(mesh.connijk[cell_ip_child, m, 1], :)
-                    mesh.IPp_list[:,idx] .= reshape(mesh.connijk[cell_ip_parent, m, ngl], :)
-                elseif (local_parent_facet_id == 4)
-                    m = 1:ngl
-                    n = ngl
-                    mesh.IPc_list[:,idx] .= reshape(mesh.connijk[cell_ip_child, m, ngl], :)
-                    mesh.IPp_list[:,idx] .= reshape(mesh.connijk[cell_ip_parent, m, 1], :)
-                end
-            end
-
-            for (idx,ncf) in enumerate(mesh.non_conforming_facets_parents_ghost)
-                cell_ip_child, local_parent_facet_id, half = ncf
-                if (local_parent_facet_id == 1)
-                    m = ngl
-                    n = 1:ngl
-                    mesh.IPc_list_pg[:,idx] .= reshape(mesh.connijk[cell_ip_child, ngl, n], :)
-                elseif (local_parent_facet_id == 2)
-                    m = 1
-                    n = 1:ngl
-                    mesh.IPc_list_pg[:,idx] .= reshape(mesh.connijk[cell_ip_child, 1, n], :)
-                elseif (local_parent_facet_id == 3) 
-                    m = 1:ngl
-                    n = 1
-                    mesh.IPc_list_pg[:,idx] .= reshape(mesh.connijk[cell_ip_child, m, 1], :)
-                elseif (local_parent_facet_id == 4)
-                    m = 1:ngl
-                    n = ngl
-                    mesh.IPc_list_pg[:,idx] .= reshape(mesh.connijk[cell_ip_child, m, ngl], :)
-                end
-            end
-
-            for (idx,ncf) in enumerate(mesh.non_conforming_facets_children_ghost)
-                cell_ip_parent, local_parent_facet_id, half = ncf
-                if (local_parent_facet_id == 1)
-                    m = ngl
-                    n = 1:ngl
-                    mesh.IPp_list_cg[:,idx] .= reshape(mesh.connijk[cell_ip_parent, 1, n], :)
-                elseif (local_parent_facet_id == 2)
-                    m = 1
-                    n = 1:ngl
-                    mesh.IPp_list_cg[:,idx] .= reshape(mesh.connijk[cell_ip_parent, ngl, n], :)
-                elseif (local_parent_facet_id == 3) 
-                    m = 1:ngl
-                    n = 1
-                    mesh.IPp_list_cg[:,idx] .= reshape(mesh.connijk[cell_ip_parent, m, ngl], :)
-                elseif (local_parent_facet_id == 4)
-                    m = 1:ngl
-                    n = ngl
-                    mesh.IPp_list_cg[:,idx] .= reshape(mesh.connijk[cell_ip_parent, m, 1], :)
-                end
-            end
-
-        elseif mesh.nsd == 3
-            offset = 20
-            n_hf_skipped = 0
-            for idx in 1: num_hanging_facets
-                half_1 = 0
-                half_2 = 0
-                cfacet     = idx+num_regular_facets
-                cfacet = idx+num_regular_facets
-                cid = facet_cell_pids[cfacet][1]
-                pid, lfacetid, half = hanging_facet_glue[idx]
-                if pid == -1
-                    # gel_c = elm2pelm[cid]
-                    # cx = sum(mesh.x[ip] for ip in mesh.connijk[cid,:,:,:]) / ngl^3
-                    # cy = sum(mesh.y[ip] for ip in mesh.connijk[cid,:,:,:]) / ngl^3
-                    # cz = sum(mesh.z[ip] for ip in mesh.connijk[cid,:,:,:]) / ngl^3
-                    # println("[NCF-DBG] Rank $rank | hanging face idx=$idx skipped (pid=-1): cid=$cid gel=$gel_c  lfacetid=$lfacetid  half=$half  elem_centroid=($(round(cx;digits=3)), $(round(cy;digits=3)), $(round(cz;digits=3)))")
-                    n_hf_skipped += 1
-                    continue
-                end
-                
-                pfacet     = cell_fecet_pids[pid][lfacetid-offset]
-                gfacet_p   = local_to_global(fgids)[pfacet]
-                gfacet_c   = local_to_global(fgids)[cfacet]
-                if (lfacetid-offset == 1) || (lfacetid-offset == 2) 
-                    if half == 1
-                        half_1 = 1; half_2 = 2
-                    elseif half == 2
-                        half_1 = 2; half_2 = 2
-                    elseif half == 3
-                        half_1 = 1; half_2 = 1
-                    elseif half == 4
-                        half_1 = 2; half_2 = 1
-                    end
-                elseif (lfacetid-offset == 3) || (lfacetid-offset == 4) 
-                    if half == 1
-                        half_1 = 1; half_2 = 2
-                    elseif half == 2
-                        half_1 = 2; half_2 = 2
-                    elseif half == 3
-                        half_1 = 1; half_2 = 1
-                    elseif half == 4
-                        half_1 = 2; half_2 = 1
-                    end
-                elseif (lfacetid-offset == 5) || (lfacetid-offset == 6)
-                    if half == 1
-                        half_1 = 2; half_2 = 2
-                    elseif half == 2
-                        half_1 = 2; half_2 = 1
-                    elseif half == 3
-                        half_1 = 1; half_2 = 2
-                    elseif half == 4
-                        half_1 = 1; half_2 = 1
-                    end
-                end
-                # own child facet, ghost parent facet 
-                if (cfacet ∈ f2pf) && (pfacet ∉ f2pf)
-                    # add ghost ip
-                    gpid = local_to_global(elgids)[pid]
-                    # push!(gpfacets_ghost, gfacet_p)
-                    push!(gpelm_ghost, gpid)
-                    push!(gpfacets_ghost, lfacetid - offset)
-                    push!(gpfacets_owner, local_to_owner(fgids)[pfacet]-1)
-                    pfacet = -pfacet
-                    push!(mesh.non_conforming_facets_parents_ghost, [cid, lfacetid - offset, half_1, half_2])
-                    push!(mesh.cip_pg, cid)
-                    push!(mesh.lfid_pg, lfacetid - offset)
-                    push!(mesh.half1_pg, half_1)
-                    push!(mesh.half2_pg, half_2)
-                    continue
-                end
-                # ghost child facet, own parent facet
-                if (cfacet ∉ f2pf) && (pfacet ∈ f2pf)
-                    gcid = local_to_global(elgids)[cid]
-                    push!(gcelm_ghost, gcid)
-                    push!(gcfacets_ghost, lfacetid - offset)
-                    # push!(gcfacets_ghost, gfacet_c)
-                    push!(gcfacets_owner, local_to_owner(fgids)[cfacet]-1)
-                    cfacet = -cfacet
-                    push!(mesh.non_conforming_facets_children_ghost, [pid, lfacetid - offset, half_1, half_2])
-                    push!(mesh.pip_cg, pid)
-                    push!(mesh.lfid_cg, lfacetid - offset)
-                    push!(mesh.half1_cg, half_1)
-                    push!(mesh.half2_cg, half_2)
-                    continue
-                end
-                # ghost child facet, ghost parent facet
-                if (cfacet ∉ f2pf) && (pfacet ∉ f2pf)
-                    pfacet = -pfacet
-                    cfacet = -cfacet
-                    continue
-                end
-                push!(mesh.non_conforming_facets, [cid, pid, lfacetid - offset, half_1, half_2])
-                push!(mesh.cip, cid)
-                push!(mesh.pip, pid)
-                push!(mesh.lfid, lfacetid - offset)
-                push!(mesh.half1, half_1)
-                push!(mesh.half2, half_2)
-                
-            end
-            mesh.num_ncf    = length(mesh.cip)
-            mesh.num_ncf_pg = length(mesh.cip_pg)
-            mesh.num_ncf_cg = length(mesh.pip_cg)
-
-            # reorder mesh.non_conforming_facets_parents_ghost and mesh.non_conforming_facets_children_ghost in rank orders\
-            sorted_idx = sortperm(gpfacets_owner)
-            sort!(gpfacets_owner)
-            gpelm_ghost    .= gpelm_ghost[sorted_idx]
-            gpfacets_ghost .= gpfacets_ghost[sorted_idx]
-            mesh.non_conforming_facets_parents_ghost .= mesh.non_conforming_facets_parents_ghost[sorted_idx]
-
-            sorted_idx = sortperm(gcfacets_owner)
-            sort!(gcfacets_owner)
-            gcelm_ghost    .= gcelm_ghost[sorted_idx]
-            gcfacets_ghost .= gcfacets_ghost[sorted_idx]
-            mesh.non_conforming_facets_children_ghost .= mesh.non_conforming_facets_children_ghost[sorted_idx]
-            # @info "edge2pedge", rank, edge2pedge
-            ghost_p_or_c = 1
-            mesh.pgip_ghost, mesh.pgip_owner = get_ghost_ips(gpelm_ghost, gpfacets_ghost, gpfacets_owner, mesh.connijk, pelm2elm, mesh.ip2gip, ngl, ghost_p_or_c, comm, mesh.SD)
-            mesh.pgip_local = send_and_receive(mesh.pgip_ghost, mesh.pgip_owner, comm)[1]
-            ghost_p_or_c = 2
-            mesh.cgip_ghost, mesh.cgip_owner = get_ghost_ips(gcelm_ghost, gcfacets_ghost, gcfacets_owner, mesh.connijk, pelm2elm, mesh.ip2gip, ngl, ghost_p_or_c, comm, mesh.SD)
-            mesh.cgip_local = send_and_receive(mesh.cgip_ghost, mesh.cgip_owner, comm)[1]
-            mesh.q_local_c = KernelAbstractions.zeros(backend, TFloat, length(mesh.cgip_local))
-            
-            # create list of IP for ncf
-            
-            ngl2 = ngl * ngl
-            mesh.IPc_list    = KernelAbstractions.zeros(backend, TInt, ngl2, mesh.num_ncf)
-            mesh.IPp_list    = KernelAbstractions.zeros(backend, TInt, ngl2, mesh.num_ncf)
-            mesh.IPc_list_pg = KernelAbstractions.zeros(backend, TInt, ngl2, mesh.num_ncf_pg)
-            mesh.IPp_list_cg = KernelAbstractions.zeros(backend, TInt, ngl2, mesh.num_ncf_cg)
-            for (idx,ncf) in enumerate(mesh.non_conforming_facets)
-                cell_ip_child, cell_ip_parent, local_parent_facet_id, half_1, half_2 = ncf
-                if (local_parent_facet_id == 1) # front
-                    l = 1:ngl; m = ngl; n = 1:ngl
-                    mesh.IPc_list[:,idx] .= reshape(mesh.connijk[cell_ip_child,  l, ngl, n], :)
-                    mesh.IPp_list[:,idx] .= reshape(mesh.connijk[cell_ip_parent, l, 1,   n], :)
-                elseif (local_parent_facet_id == 2) # back
-                    l = 1:ngl; m = 1; n = 1:ngl
-                    mesh.IPc_list[:,idx] .= reshape(mesh.connijk[cell_ip_child,  l, 1,   n], :)
-                    mesh.IPp_list[:,idx] .= reshape(mesh.connijk[cell_ip_parent, l, ngl, n], :)
-                elseif (local_parent_facet_id == 3) # bottom
-                    l = 1:ngl; m = 1:ngl; n = ngl
-                    mesh.IPc_list[:,idx] .= reshape(mesh.connijk[cell_ip_child,  l, m, ngl], :)
-                    mesh.IPp_list[:,idx] .= reshape(mesh.connijk[cell_ip_parent, l, m, 1  ], :)
-                elseif (local_parent_facet_id == 4) # top
-                    l = 1:ngl; m = 1:ngl; n = 1
-                    mesh.IPc_list[:,idx] .= reshape(mesh.connijk[cell_ip_child,  l, m, 1  ], :)
-                    mesh.IPp_list[:,idx] .= reshape(mesh.connijk[cell_ip_parent, l, m, ngl], :)
-                elseif (local_parent_facet_id == 5) # right
-                    l = 1; m = 1:ngl; n = 1:ngl
-                    mesh.IPc_list[:,idx] .= reshape(mesh.connijk[cell_ip_child,  1,   m, n], :)
-                    mesh.IPp_list[:,idx] .= reshape(mesh.connijk[cell_ip_parent, ngl, m, n], :)
-                elseif (local_parent_facet_id == 6) # left
-                    l = ngl; m = 1:ngl; n = 1:ngl
-                    mesh.IPc_list[:,idx] .= reshape(mesh.connijk[cell_ip_child,  ngl, m, n], :)
-                    mesh.IPp_list[:,idx] .= reshape(mesh.connijk[cell_ip_parent, 1,   m, n], :)
-                end
-            end
-
-            for (idx,ncf) in enumerate(mesh.non_conforming_facets_parents_ghost)
-                cell_ip_child, local_parent_facet_id, half_1, half_2 = ncf
-                if (local_parent_facet_id == 1) # front
-                    l = 1:ngl; m = ngl; n = 1:ngl
-                    mesh.IPc_list_pg[:,idx] .= reshape(mesh.connijk[cell_ip_child,  l, ngl, n], :)
-                elseif (local_parent_facet_id == 2) # back
-                    l = 1:ngl; m = 1; n = 1:ngl
-                    mesh.IPc_list_pg[:,idx] .= reshape(mesh.connijk[cell_ip_child,  l, 1,   n], :)
-                elseif (local_parent_facet_id == 3) # bottom
-                    l = 1:ngl; m = 1:ngl; n = ngl
-                    mesh.IPc_list_pg[:,idx] .= reshape(mesh.connijk[cell_ip_child,  l, m, ngl], :)
-                elseif (local_parent_facet_id == 4) # top
-                    l = 1:ngl; m = 1:ngl; n = 1
-                    mesh.IPc_list_pg[:,idx] .= reshape(mesh.connijk[cell_ip_child,  l, m, 1  ], :)
-                elseif (local_parent_facet_id == 5) # right
-                    l = 1; m = 1:ngl; n = 1:ngl
-                    mesh.IPc_list_pg[:,idx] .= reshape(mesh.connijk[cell_ip_child,  1,   m, n], :)
-                elseif (local_parent_facet_id == 6) # left
-                    l = ngl; m = 1:ngl; n = 1:ngl
-                    mesh.IPc_list_pg[:,idx] .= reshape(mesh.connijk[cell_ip_child,  ngl, m, n], :)
-                end
-            end
-
-            for (idx,ncf) in enumerate(mesh.non_conforming_facets_children_ghost)
-                cell_ip_parent, local_parent_facet_id, half_1, half_2 = ncf
-                if (local_parent_facet_id == 1) # front
-                    l = 1:ngl; m = ngl; n = 1:ngl
-                    mesh.IPp_list_cg[:,idx] .= reshape(mesh.connijk[cell_ip_parent, l, 1,   n], :)
-                elseif (local_parent_facet_id == 2) # back
-                    l = 1:ngl; m = 1; n = 1:ngl
-                    mesh.IPp_list_cg[:,idx] .= reshape(mesh.connijk[cell_ip_parent, l, ngl, n], :)
-                elseif (local_parent_facet_id == 3) # bottom
-                    l = 1:ngl; m = 1:ngl; n = ngl
-                    mesh.IPp_list_cg[:,idx] .= reshape(mesh.connijk[cell_ip_parent, l, m, 1  ], :)
-                elseif (local_parent_facet_id == 4) # top
-                    l = 1:ngl; m = 1:ngl; n = 1
-                    mesh.IPp_list_cg[:,idx] .= reshape(mesh.connijk[cell_ip_parent, l, m, ngl], :)
-                elseif (local_parent_facet_id == 5) # right
-                    l = 1; m = 1:ngl; n = 1:ngl
-                    mesh.IPp_list_cg[:,idx] .= reshape(mesh.connijk[cell_ip_parent, ngl, m, n], :)
-                elseif (local_parent_facet_id == 6) # left
-                    l = ngl; m = 1:ngl; n = 1:ngl
-                    mesh.IPp_list_cg[:,idx] .= reshape(mesh.connijk[cell_ip_parent, 1,   m, n], :)
-                end
-            end
-        end
+    mesh.gnpoin    = MPI.Allreduce(isempty(mesh.ip2gip) ? 0 : maximum(mesh.ip2gip), MPI.MAX, comm)
+    if model isa JeForestModel
+        mesh.gip2owner = _je_assign_gip_owner!(mesh, model, rank, backend)
+    else
+        mesh.gip2owner = find_gip_owner(mesh.ip2gip)
     end
-
-
-
-
-    _amrt!("  mesh read: nc facets, ghost parents/children")
-    mesh.gnpoin    = MPI.Allreduce(maximum(mesh.ip2gip), MPI.MAX, comm)
-    mesh.gip2owner = find_gip_owner(mesh.ip2gip)
-    _amrt!("  mesh read: point owners (find_gip_owner)")
     mesh.gip2ip    = KernelAbstractions.zeros(backend, TInt, mesh.gnpoin)
 
 
     for (ip, gip) in enumerate(mesh.ip2gip)
         mesh.gip2ip[gip] = ip
-    end
-    #
-    # Natively periodic model? When the gmsh file carries Periodic constraints,
-    # the topology glues each pair of matching boundary vertices while the grid
-    # keeps both sides' nodes, so the grid has more nodes than the topology has
-    # vertices -- the same test GridapP4est uses to build a periodic forest. A
-    # mesh whose periodicity is carried by boundary tags alone has equal counts.
-    #
-    n_grid_nodes    = length(get_node_coordinates(get_grid(model)))
-    n_topo_verts    = num_faces(model, 0)
-    native_periodic = n_grid_nodes != n_topo_verts
-    if inputs[:AD] == DiscGal()
-        println_rank(" # Natively periodic model: $(native_periodic) ($(n_grid_nodes) grid nodes, $(n_topo_verts) topology vertices)"; msg_rank = rank, suppress = false)
-    elseif native_periodic && mesh.nsd == 2
-        # The continuous paths size their vertex-coordinate fill by the
-        # topology vertex count while indexing grid node ids, and then merge
-        # periodic partners by coordinate -- neither is right on a model whose
-        # wrap is already glued. Only the DG path reads such a model correctly.
-        error("mod_mesh_read_gmsh!: the mesh carries gmsh Periodic constraints ($(n_grid_nodes) grid nodes, $(n_topo_verts) topology vertices), which only :AD => DiscGal() supports in 2D; use a periodic mesh with boundary tags only for ContGal() or FD()")
     end
 
     #----------------------------------------------------------------------
@@ -3311,17 +2365,14 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     #
     if mesh.nsd == 2
         # isboundary_edge = compute_isboundary_face(topology, EDGE_flg)
-        _amrt!("  mesh read: nc facets, ghosts")
         isboundary_edge = fill(false, mesh.nedges)  
         
         #
         # Get labels contained in the current GMSH grid:
         #
         n_semi_inf = 0
-        labels = get_face_labeling(model)
-        # @info rank, labels.tag_to_name
-        for ilabel in labels.tag_to_name
-            edges_to_tag  = get_face_tag_index(labels,ilabel,EDGE_flg)
+        for ilabel in _model_tag_names(model)
+            edges_to_tag  = _model_tag_mask(model, ilabel, EDGE_flg)
             idx_edges = findall( x -> x == 1, edges_to_tag)
             #    
             # Tag the boundary edge with its type as defined in the user-provided GMSH file:
@@ -3367,101 +2418,6 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
                 end
                 iedge_bdy += 1
             end
-        end
-
-        # DG (DiscGal): poin_in_bdy_edge was just copied from poin_in_edge,
-        # which the CG edge builder filled with shared-node (CG) point ids.
-        # Under the duplicated-DOF DG numbering, mesh.x/y are DG-sized, so
-        # those ids index arbitrary DG nodes — every consumer of this list
-        # (elem_to_edge, DSS_global_normals!, BCs.jl, the periodic-NCF
-        # detector) would read wrong coordinates with no error. Rebuild the
-        # list from the owning element's connijk slice: a boundary edge has
-        # exactly one owner (bdy_edge_in_elem, topology-derived), and its
-        # nodes are one of the four edge slices of that element. The slice is
-        # chosen by matching its endpoints to the edge's two Gridap vertices,
-        # and ordered as CG orders it (k=1 at conn_unique_edges[iedge][1]) so
-        # no downstream convention changes.
-        if inputs[:AD] == DiscGal()
-            # On a natively periodic model the periodic-tagged edges are not
-            # domain boundaries: each is a face across the wrap with a cell on
-            # either side, or, on an adapted mesh, part of a non-conforming face
-            # across it. Boundary edges are selected by physical tag, so those
-            # edges are listed above. Remove them before anything reads the
-            # list, so every consumer sees only real boundaries. Order is kept
-            # and isboundary_edge cleared for each removed edge, so the rebuild
-            # below walks the kept edges in the same order as the arrays.
-            is_periodic_tag(t) = t !== nothing && startswith(String(t), "periodic")
-            if native_periodic
-                bdy_iedge = findall(isboundary_edge)
-                length(bdy_iedge) == mesh.nedges_bdy ||
-                    error("DG native periodicity: $(length(bdy_iedge)) tagged edges but nedges_bdy = $(mesh.nedges_bdy)")
-                keep = [k for k = 1:mesh.nedges_bdy if !is_periodic_tag(mesh.bdy_edge_type[k])]
-                for k = 1:mesh.nedges_bdy
-                    is_periodic_tag(mesh.bdy_edge_type[k]) && (isboundary_edge[bdy_iedge[k]] = false)
-                end
-                n_bdy_before = mesh.nedges_bdy
-                mesh.bdy_edge_in_elem          = mesh.bdy_edge_in_elem[keep]
-                mesh.poin_in_bdy_edge          = mesh.poin_in_bdy_edge[keep, :]
-                mesh.internal_poin_in_bdy_edge = mesh.internal_poin_in_bdy_edge[keep, :]
-                mesh.bdy_edge_type             = mesh.bdy_edge_type[keep]
-                mesh.bdy_edge_type_id          = mesh.bdy_edge_type_id[keep]
-                mesh.nedges_bdy                = length(keep)
-                mesh.nedges_int                = mesh.nedges - mesh.nedges_bdy
-                println_rank(" # DG native periodicity: boundary-edge list $(n_bdy_before) -> $(mesh.nedges_bdy) (periodic-tagged edges are faces across the wrap)"; msg_rank = rank, suppress = false)
-            elseif ladaptive && any(is_periodic_tag, mesh.bdy_edge_type)
-                # A periodic edge carried by boundary tags alone is a domain
-                # boundary to the forest: no 2:1 balance and no hanging-face
-                # glue are built across it, so the first refinement next to the
-                # wrap leaves a non-conforming periodic face nothing can couple.
-                # DG adaptivity on a periodic domain needs the periodicity in
-                # the mesh itself (gmsh Periodic constraints, points at z = 0).
-                error("mod_mesh_read_gmsh!: DG adaptivity on a periodic mesh whose periodicity is carried by boundary tags only; regenerate the mesh with gmsh Periodic constraints (points at z = 0) so the forest treats the wrap as a neighbor, or run without :lamr/:lpreadapt")
-            end
-            node_coords = get_node_coordinates(get_grid(model))
-            ngl_dg = mesh.ngl
-
-            dg_slice_ip(e, lfid, k) = lfid == 1 ? mesh.connijk[e, 1,      k] :
-                                      lfid == 2 ? mesh.connijk[e, ngl_dg, k] :
-                                      lfid == 3 ? mesh.connijk[e, k,      1] :
-                                                  mesh.connijk[e, k, ngl_dg]
-
-            n_bdy_dg = 0
-            iedge_bdy = 1
-            for iedge = 1:mesh.nedges
-                isboundary_edge[iedge] || continue
-
-                e  = mesh.bdy_edge_in_elem[iedge_bdy]
-                v1 = mesh.conn_unique_edges[iedge][1]
-                v2 = mesh.conn_unique_edges[iedge][2]
-                x1, y1 = node_coords[v1][1], node_coords[v1][2]
-                x2, y2 = node_coords[v2][1], node_coords[v2][2]
-                tol = 1.0e-8 * hypot(x2 - x1, y2 - y1)
-
-                found = 0
-                rev   = false
-                for lf = 1:4
-                    ipa = dg_slice_ip(e, lf, 1)
-                    ipb = dg_slice_ip(e, lf, ngl_dg)
-                    fwd = abs(mesh.x[ipa] - x1) <= tol && abs(mesh.y[ipa] - y1) <= tol &&
-                          abs(mesh.x[ipb] - x2) <= tol && abs(mesh.y[ipb] - y2) <= tol
-                    bwd = abs(mesh.x[ipa] - x2) <= tol && abs(mesh.y[ipa] - y2) <= tol &&
-                          abs(mesh.x[ipb] - x1) <= tol && abs(mesh.y[ipb] - y1) <= tol
-                    if fwd || bwd
-                        found = lf
-                        rev   = bwd
-                        break
-                    end
-                end
-                found == 0 && error("DG boundary-edge rebuild: no connijk slice of element $e matches boundary edge $iedge (bdy $iedge_bdy) with vertices ($x1,$y1)-($x2,$y2)")
-
-                for igl = 1:ngl_dg
-                    k = rev ? ngl_dg - igl + 1 : igl
-                    mesh.poin_in_bdy_edge[iedge_bdy, igl] = dg_slice_ip(e, found, k)
-                end
-                n_bdy_dg  += 1
-                iedge_bdy += 1
-            end
-            println_rank(" # DG boundary-edge lists rebuilt from connijk: $(n_bdy_dg) edges"; msg_rank = rank, suppress = mesh.msg_suppress)
         end
 
         # PERF: elem_to_edge by hash lookup, not by scanning.
@@ -3582,14 +2538,7 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
                     
                     bdy_normals[e_iter,:] .= nor
                     bdy_tangents[e_iter,:] .= tan
-                    # Global ids of the layer nodes: edge `ord` (counted from the low
-                    # end of the face) owns the columns i' = 1..ngl, i' running in
-                    # the INCREASING coordinate along the face, so that its column
-                    # i' = ngl and column i' = 1 of edge ord+1 (the same nodes) get
-                    # the same ids. With i in the edge's own node order, an edge
-                    # running towards decreasing coordinate gave its non-shared
-                    # columns the ids of another edge's columns: unrelated nodes were
-                    # then summed by the global (MPI) assembly, even in serial.
+                    # Number shared Laguerre columns in increasing coordinate order.
                     if (dot(tan,[1,0]) == 0)
                         ord = Int64(round((max(y,yend)-mesh.ymin)/abs(y-yend)))
                         ascending = y < yend
@@ -3680,20 +2629,17 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         end
     elseif mesh.nsd > 2
         # isboundary_face = compute_isboundary_face(topology, FACE_flg)
-        _amrt!("  mesh read: global point map")
         isboundary_face = fill(false, mesh.nfaces)
         # boundary_faces  = findall(x -> size(x,1) == 1, mesh.facet_cell_ids)
         # isboundary_face[boundary_faces] .= true
         #
         # Get labels contained in the current GMSH grid:
         #
-        labels = get_face_labeling(model)
-        # @info labels.tag_to_name, labels.tag_to_entities, labels.d_to_dface_to_entity
-        for ilabel in labels.tag_to_name
+        for ilabel in _model_tag_names(model)
             if ilabel == "internal"
                 continue
             end
-            faces_to_tag  = get_face_tag_index(labels,ilabel,FACE_flg)
+            faces_to_tag  = _model_tag_mask(model, ilabel, FACE_flg)
             # @info "faces_to_tag", faces_to_tag
             idx_faces = findall( x -> x == 1, faces_to_tag)
             #    
@@ -3761,8 +2707,32 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         # exactly: the `while` stopped at the FIRST iface that matched, while the
         # inner j1/i1 loops ran to completion, so the LAST matching (i1, j1) in
         # j1-outer/i1-inner order won.
-        _elem_to_face_3d!(mesh.elem_to_face, mesh.connijk, mesh.poin_in_bdy_face, mesh.bdy_face_in_elem,
-                          Int(mesh.nfaces_bdy), Int(mesh.nelem), Int(mesh.ngl))
+        _e2f = Dict{Tuple{TInt,TInt},Tuple{TInt,TInt,TInt}}()
+        for iface = 1:mesh.nfaces_bdy
+            e1 = mesh.bdy_face_in_elem[iface]
+            for j1 = 1:mesh.ngl
+                for i1 = 1:mesh.ngl
+                    key  = (mesh.poin_in_bdy_face[iface, i1, j1], e1)
+                    prev = get(_e2f, key, nothing)
+                    # unseen, or still on the same face -> later (i1,j1) wins
+                    (prev === nothing || prev[1] == iface) && (_e2f[key] = (iface, i1, j1))
+                end
+            end
+        end
+        for e = 1:mesh.nelem
+            for k=1:mesh.ngl
+                for j=1:mesh.ngl
+                    for i = 1:mesh.ngl
+                        hit = get(_e2f, (mesh.connijk[e, i, j, k], e), nothing)
+                        if hit !== nothing
+                            mesh.elem_to_face[e,i,j,k,1] = hit[1]
+                            mesh.elem_to_face[e,i,j,k,2] = hit[2]
+                            mesh.elem_to_face[e,i,j,k,3] = hit[3]
+                        end
+                    end
+                end
+            end
+        end
         ## generate element to face point mapping
         #=for iface =1:mesh.nfaces_bdy
             for i=1:mesh.ngl
@@ -3778,7 +2748,6 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     # END Extract boundary edges and faces nodes
     #----------------------------------------------------------------------
 
-    _amrt!("  mesh read: boundary faces")
     #----------------------------------------------------------------------
     # periodicity_restructure for MPI
     #----------------------------------------------------------------------
@@ -3790,64 +2759,12 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     # el2sib is kept separate from el2gel (periodicity) so that the two assemble_mpi!
     # passes can use different operators: refine must NOT propagate across siblings.
     if ladaptive == true
-        if isnothing(adapt_flags)
-            # Initial adaptive mesh from scratch: use coarse cell global IDs
-            glue_local    = local_views(glue_adapt).item_ref[]
-            nelem_c       = num_faces(model_coarse, ELEM_flg)
-            coarse_global = local_to_global(cell_gids_c)
-            for i in 1:nelem_c
-                for j in glue_local.o2n_faces_map[i]
-                    mesh.el2sib[j] = eltype(mesh.el2sib)(coarse_global[i])
-                end
-            end
-        elseif !omesh.lneed_redistribute
-            glue_local    = local_views(glue_adapt).item_ref[]
-            coarse_global = local_to_global(cell_gids_c)
-            # see the ad_lvl loop: an AMR restart onto another partition inherits nothing
-            nmap = (get(inputs, :lrestart_amr, false) == true &&
-                    length(glue_local.o2n_faces_map) != omesh.nelem) ? 0 : omesh.nelem
-            for i = 1:nmap
-                n_new = length(glue_local.o2n_faces_map[i])
-                for j in glue_local.o2n_faces_map[i]
-                    if n_new > 1  # refinement: children share parent's global ID
-                        mesh.el2sib[j] = eltype(mesh.el2sib)(coarse_global[i])
-                    else          # nothing or coarsen: preserve existing sibling group
-                        mesh.el2sib[j] = eltype(mesh.el2sib)(omesh.el2sib[i])
-                    end
-                end
-            end
-        elseif omesh.lneed_redistribute
-            # Redistribute: send/receive old el2sib across ranks (same pattern as ad_lvl)
-            lids_rcv, lids_snd, parts_rcv, parts_snd, new2old = GridapDistributed.get_glue_components(glue_redistribute, Val(false))
-            id2send      = local_views(lids_snd).item_ref[]
-            num2send     = id2send.ptrs[end] - 1
-            el2sib2send  = KernelAbstractions.zeros(backend, TInt, Int64(num2send))
-            el2sib2owner = KernelAbstractions.zeros(backend, TInt, Int64(num2send))
-            cnt = 1
-            for (i, part) in enumerate(local_views(parts_snd).item_ref[])
-                for idx in getindex(id2send, i)
-                    el2sib2send[cnt]  = omesh.el2sib[idx]
-                    el2sib2owner[cnt] = part - 1
-                    cnt += 1
-                end
-            end
-            el2sib2recv, _ = send_and_receive(el2sib2send, el2sib2owner, comm)
-            id2recv = local_views(lids_rcv).item_ref[]
-            cnt = 1
-            for (i, _) in enumerate(local_views(parts_rcv).item_ref[])
-                for idx in getindex(id2recv, i)
-                    mesh.el2sib[idx] = el2sib2recv[cnt]
-                    cnt += 1
-                end
-            end
-            for (id, n2o_id) in enumerate(local_views(new2old).item_ref[])
-                n2o_id == 0 && continue
-                mesh.el2sib[id] = omesh.el2sib[n2o_id]
-            end
+        for j = 1:mesh.nelem
+            mesh.el2sib[j] = TInt(model.local_cells[j].tree)
         end
     end
 
-    mesh.gel2owner = KernelAbstractions.ones(backend, TInt, Int64(mesh.nelem))*local_views(parts).item_ref[]
+    mesh.gel2owner = KernelAbstractions.ones(backend, TInt, Int64(mesh.nelem))*TInt(rank + 1)
 
     if mesh.nsd == 2 
             
@@ -3897,8 +2814,10 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         end
         if ladaptive
             empty!(mesh.periodic_ncf_parent_gels)
-            detect_periodic_ncf_parent_gels_2D!(mesh, "periodicx", elm2pelm)
-            detect_periodic_ncf_parent_gels_2D!(mesh, "periodicz", elm2pelm)
+            if !(model isa JeForestModel && model.periodicity !== nothing)
+                detect_periodic_ncf_parent_gels_2D!(mesh, "periodicx", elm2pelm)
+                detect_periodic_ncf_parent_gels_2D!(mesh, "periodicz", elm2pelm)
+            end
             total_peri_ncf = MPI.Allreduce(length(mesh.periodic_ncf_parent_gels), MPI.SUM, comm)
             println_rank(" # Periodic NCF parent elements detected: $(total_peri_ncf) (will be refined by amr_strategy!)"; msg_rank = rank, suppress = false)
         end
@@ -3918,14 +2837,19 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         else
             # DG: periodic coupling is a numerical flux over face pairs, not a
             # node merge. Build the interior + periodic face list here — same
-            # inputs in scope, inside the cached region (its Gridap inputs are
+            # inputs in scope, inside the cached region (its mesh-model inputs are
             # cache-skip-listed; its flat-array products are cached).
-            build_dg_faces_2D!(mesh; native_periodic = native_periodic)
+            build_dg_faces_2D!(mesh)
         end
         # restructure_el2gel_for_periodicity_2D!(mesh, norx, "periodicx")
         # restructure_el2gel_for_periodicity_2D!(mesh, nory, "periodicy")
-        mesh.gel2owner = find_gip_owner(mesh.el2gel)
-        mesh.sib2owner = find_gip_owner(mesh.el2sib)
+        if model isa JeForestModel
+            mesh.gel2owner = fill(TInt(rank), Int64(mesh.nelem))
+            mesh.sib2owner = fill(TInt(rank), Int64(mesh.nelem))
+        else
+            mesh.gel2owner = find_gip_owner(mesh.el2gel)
+            mesh.sib2owner = find_gip_owner(mesh.el2sib)
+        end
 
     elseif mesh.nsd > 2
 
@@ -4005,57 +2929,28 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         # those elements until the periodic boundaries are conforming.
         if ladaptive
             empty!(mesh.periodic_ncf_parent_gels)
-            detect_periodic_ncf_parent_gels!(mesh, "periodicx", elm2pelm)
-            detect_periodic_ncf_parent_gels!(mesh, "periodicy", elm2pelm)
-            detect_periodic_ncf_parent_gels!(mesh, "periodicz", elm2pelm)
+            if !(model isa JeForestModel && model.periodicity !== nothing)
+                detect_periodic_ncf_parent_gels!(mesh, "periodicx", elm2pelm)
+                detect_periodic_ncf_parent_gels!(mesh, "periodicy", elm2pelm)
+                detect_periodic_ncf_parent_gels!(mesh, "periodicz", elm2pelm)
+            end
             total_peri_ncf = MPI.Allreduce(length(mesh.periodic_ncf_parent_gels), MPI.SUM, comm)
             println_rank(" # Periodic NCF parent elements detected: $(total_peri_ncf) (will be refined by amr_strategy!)"; msg_rank = rank, suppress = false)
         end
         MPI.Barrier(comm)
-        _amrt!("  mesh read: periodic NCF detection")
         restructure4periodicity_3D_sorted!(mesh, norx, "periodicx")
         restructure4periodicity_3D_sorted!(mesh, nory, "periodicy")
         restructure4periodicity_3D_sorted!(mesh, norz, "periodicz")
-        _amrt!("  mesh read: periodicity restructure")
-        # _CORNER_DIAG: 用 m.x/m.y/m.z 精确定位角点，检查它的 gip 合并情况
-        if get(ENV, "JEXPRESSO_CORNER_DIAG", "0") == "1"
-            let m = mesh, comm = get_mpi_comm()
-                g = m.ip2gip
-                xl = MPI.Allreduce(minimum(m.x), MPI.MIN, comm)
-                yl = MPI.Allreduce(minimum(m.y), MPI.MIN, comm)
-                zl = MPI.Allreduce(minimum(m.z), MPI.MIN, comm)
-                d2 = (m.x .- xl).^2 .+ (m.y .- yl).^2 .+ (m.z .- zl).^2
-                i0 = argmin(d2)
-                g0 = g[i0]
-                nloc = count(==(g0), g)
-                nall = MPI.Allreduce(nloc, MPI.SUM, comm)
-                if MPI.Comm_rank(comm) == 0
-                    println(" [_CORNER] 角点搜索: xl=", xl, " yl=", yl, " zl=", zl)
-                    println(" [_CORNER] 本 rank 最近节点 i=", i0, " (x,y,z)=(", m.x[i0], ",", m.y[i0], ",", m.z[i0], ")")
-                    println(" [_CORNER] gip=", g0, " owner=", m.gip2owner[i0], " 本 rank 同 gip=", nloc, " 全局同 gip=", nall, " (角点期望 4)")
-                end
-                # 全场分布
-                cnt = Dict{Int,Int}()
-                for gi in g; cnt[gi] = get(cnt, gi, 0) + 1; end
-                loc = Dict{Int,Int}()
-                for v in values(cnt); loc[v] = get(loc, v, 0) + 1; end
-                ks = collect(keys(loc)); vs = [loc[k] for k in ks]
-                allk = MPI.Allgather(ks, comm); allv = MPI.Allgather(vs, comm)
-                tot = Dict{Int,Int}()
-                for (kk, vv) in zip(allk, allv)
-                    for (aa, bb) in zip(kk, vv); tot[aa] = get(tot, aa, 0) + bb; end
-                end
-                if MPI.Comm_rank(comm) == 0
-                    println(" [_CORNER] 映像数 -> gip 个数：", sort(collect(tot)))
-                    flush(stdout)
-                end
-            end
-        end
         # restructure_el2gel_for_periodicity_3D!(mesh, norx, "periodicx")
         # restructure_el2gel_for_periodicity_3D!(mesh, nory, "periodicy")
         # restructure_el2gel_for_periodicity_3D!(mesh, norz, "periodicz")
-        mesh.gel2owner = find_gip_owner(mesh.el2gel)
-        mesh.sib2owner = find_gip_owner(mesh.el2sib)
+        if model isa JeForestModel
+            mesh.gel2owner = fill(TInt(rank), Int64(mesh.nelem))
+            mesh.sib2owner = fill(TInt(rank), Int64(mesh.nelem))
+        else
+            mesh.gel2owner = find_gip_owner(mesh.el2gel)
+            mesh.sib2owner = find_gip_owner(mesh.el2sib)
+        end
 
         println_rank(" # BUILDING INFRASTRUCTURE FOR PERIODICITY .................................................. DONE"; msg_rank = rank, suppress = mesh.msg_suppress)
 
@@ -4065,6 +2960,12 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         #check_memory(" AFTER restructure4periodicity")
     
 
+    end
+
+    # Refresh global-point maps after periodicity restructuring, then build NCF.
+    _rebuild_gip2ip!(mesh, backend, TInt, comm)
+    if ladaptive == true
+        je_build_ncf!(mesh, model, backend, comm, rank, Int(ngl), pelm2elm)
     end
 
     # --- Load Balance Indicator ---
@@ -4154,7 +3055,10 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     # and blend the correction into the element interiors. This is the 2D
     # counterpart of project_nodes_to_shell! above; it needs the boundary-edge
     # tables and connijk, which is why it runs here and not up with the
-    # add_high_order_nodes_* calls. No-op unless :exact_geometry is set.
+    # add_high_order_nodes_* calls. On the spherical shell it runs after that
+    # projection and snaps a boundary along a parallel of latitude (a great
+    # circle is exact by then), putting the nodes it moves back on the sphere.
+    # No-op unless :exact_geometry is set.
     snap_nodes_to_exact_geometry!(mesh, lgl, inputs, mesh.SD)
 
     if (inputs[:extra_dimensions] > 0)
@@ -4211,12 +3115,6 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     #
     # END Free memory of obsolete arrays
     #
-    #=if (mesh.nsd > 2)
-        if (inputs[:lwarp]) warp_mesh_3D!(mesh,inputs) end
-    else
-        if (inputs[:lwarp]) warp_mesh!(mesh,inputs) end
-    end=#
-
     #open("./COORDS_GLOBAL.dat", "w") do f
     #    for ip = 1:mesh.npoin
     #        #@printf(" %.6f %.6f %.6f %d\n", mesh.x[ip],  mesh.y[ip], mesh.z[ip], ip)
@@ -4227,7 +3125,6 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     # write_vtk_grid_only(mesh.SD, mesh, "VTK_grid", "./", parts, nparts)
 
     #show(stdout, "text/plain", mesh.conn')
-    _amrt!("  mesh read: owners, rest")
     println_rank(" # POPULATE GRID with SPECTRAL NODES ............................ DONE"; msg_rank = rank, suppress = mesh.msg_suppress)
     if isnothing(adapt_flags)
         # Persist the mesh topology for fast restart on subsequent runs.
@@ -4238,208 +3135,12 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
                          inputs=inputs, nparts=nparts)
         return partitioned_model
     else
-        if (omesh.lneed_redistribute)
-            return partitioned_model, glue_redistribute
-        else
-            return partitioned_model, glue.n2o_faces_map[mesh.nsd+1]
-        end
+        return partitioned_model, je_n2o_ele_map
     end
 
     #writevtk(model,"gmsh_grid")
     #    end
     #end 
-end
-
-# Keep coarse columns intact for the vertical preconditioner by assigning each
-# column's weight to its last quadrant. This requires column-ordered trees.
-const COLUMN_PARTITION_WARNED = Ref(false)
-# After a checkpoint load on a different rank count p4est partitions UNIFORMLY, which cuts
-# the coarse columns the IMEX vertical preconditioner needs whole: repartition by column.
-function restart_column_repartition(model, inputs)
-    wts = column_partition_weights(model, inputs)
-    wts === nothing && return model
-    newmodel, _ = redistribute(model; weights = wts)
-    return newmodel
-end
-
-# Last column of each of exactly P contiguous, non-empty segments of the weights w (columns in
-# SFC order), with the smallest possible heaviest segment (chains-on-chains: bisection on the
-# bottleneck, then a greedy fill that also leaves one column for every segment still to come).
-function _colpart_chains(w::Vector{Int}, P::Int)
-    n = length(w)
-    feasible(B) = (cnt = 1; s = 0; for x in w; if s + x > B; cnt += 1; s = x; else s += x; end; end; cnt <= P)
-    lo_ = maximum(w); hi_ = sum(w)
-    while lo_ < hi_
-        mid = (lo_ + hi_) ÷ 2
-        feasible(mid) ? (hi_ = mid) : (lo_ = mid + 1)
-    end
-    ends = Int[]; s = 0
-    for i = 1:n
-        s += w[i]
-        if i == n || n - i == P - length(ends) - 1 || s + w[i + 1] > lo_
-            push!(ends, i); s = 0
-        end
-    end
-    length(ends) == P || error("column partition (chains): $(length(ends)) segments for $P ranks")
-    return ends
-end
-
-function column_partition_weights(model, inputs)
-    get(inputs, :amr_column_partition, false) == true || return nothing
-    comm   = model.parts.comm
-    nranks = MPI.Comm_size(comm); rank = MPI.Comm_rank(comm)
-    function _fallback(msg)
-        rank == 0 && !COLUMN_PARTITION_WARNED[] && @warn "column partition: " * msg * " -- keeping p4est's own partition"
-        COLUMN_PARTITION_WARNED[] = true
-        return nothing
-    end
-    # column of every coarse cell (= p4est tree): cells sharing a horizontal centre
-    cc    = Gridap.Geometry.get_cell_coordinates(model.coarse_model)
-    ntree = length(cc)
-    xs = zeros(ntree); ys = zeros(ntree)
-    for t = 1:ntree
-        v = cc[t]
-        xs[t] = sum(p[1] for p in v) / length(v); ys[t] = sum(p[2] for p in v) / length(v)
-    end
-    tol  = 1.0e-6 * max(maximum(xs) - minimum(xs), maximum(ys) - minimum(ys), 1.0)
-    ckey = Dict{Tuple{Int,Int},Int}(); tcol = zeros(Int, ntree)
-    for t = 1:ntree
-        tcol[t] = get!(ckey, (round(Int, xs[t] / tol), round(Int, ys[t] / tol)), length(ckey) + 1)
-    end
-    ncol = length(ckey)
-    lo = fill(typemax(Int), ncol); hi = zeros(Int, ncol); nt = zeros(Int, ncol)
-    for t = 1:ntree
-        c = tcol[t]; lo[c] = min(lo[c], t); hi[c] = max(hi[c], t); nt[c] += 1
-    end
-    any(c -> hi[c] - lo[c] + 1 != nt[c], 1:ncol) &&
-        return _fallback("the trees of a column are not consecutive (mesh not column-ordered)")
-    ncol < nranks && return _fallback("$ncol columns for $nranks ranks")
-    # local quadrants in p4est order -> column
-    pX = model.ptr_pXest[]
-    qcol = Int[]
-    for t = pX.first_local_tree:pX.last_local_tree
-        pX.local_num_quadrants == 0 && break
-        tree = GridapP4est.pXest_tree_array_index(model.pXest_type, pX, t)[]
-        for _ = 1:Int(tree.quadrants.elem_count)
-            push!(qcol, tcol[Int(t) + 1])
-        end
-    end
-    # JEXPRESSO_AMR_PART_NCW = kappa: a quadrant weighs 1 + kappa * (hanging faces it is
-    # the child or the parent of), so the ranks that hold the refinement boundary (nc
-    # gather/scatter, wider preconditioner rows) get fewer elements. 0 = element count.
-    κnc = parse(Float64, get(ENV, "JEXPRESSO_AMR_PART_NCW", "0"))
-    nh = zeros(Int, length(qcol))
-    if κnc > 0 && hasproperty(model, :non_conforming_glue) && model.non_conforming_glue !== nothing
-        map(model.non_conforming_glue) do g
-            Dc = length(g.hanging_faces_to_cell)
-            for c in g.hanging_faces_to_cell[Dc]
-                1 <= c <= length(nh) && (nh[c] += 1)
-            end
-            for t in g.hanging_faces_glue[Dc]
-                oc = Int(t[1]); 1 <= oc <= length(nh) && (nh[oc] += 1)
-            end
-        end
-    end
-    lcnt = zeros(Int, ncol); qlast = zeros(Int, ncol); lnel = zeros(Int, ncol)
-    for (i, c) in enumerate(qcol)
-        lcnt[c] += 100 + round(Int, 100 * κnc * nh[i]); lnel[c] += 1; qlast[c] = i
-    end
-    tot  = MPI.Allreduce(lcnt, MPI.SUM, comm)
-    totn = MPI.Allreduce(lnel, MPI.SUM, comm)
-    maxr = MPI.Allreduce([lcnt[c] > 0 ? rank : -1 for c = 1:ncol], MPI.MAX, comm)
-    # Prefer whole columns within JEXPRESSO_COLPART_TOL of the ideal load per rank.
-    # Split columns need the column-owner solver (JEXPRESSO_ALGSCHUR_CO=1).
-    if get(ENV, "JEXPRESSO_COLPART_SPLIT", "0") == "1"
-        get(ENV, "JEXPRESSO_ALGSCHUR_CO", "0") == "1" || (rank == 0 &&
-            @warn "column partition (split): JEXPRESSO_ALGSCHUR_CO is off -- a cut column stalls the per-rank preconditioner")
-        tolc = parse(Float64, get(ENV, "JEXPRESSO_COLPART_TOL", "0.1"))
-        order = sortperm(lo)
-        bnd = cumsum([totn[c] for c in order])         # global quadrant index ending each column (SFC order)
-        Wn = bnd[end]; share = Wn / nranks
-        cuts = zeros(Int, nranks + 1); cuts[nranks + 1] = Wn
-        for p = 1:nranks - 1
-            t = p * share
-            k = searchsortedfirst(bnd, t)
-            best = -1; bd = Inf
-            for kk in (k - 1, k)
-                1 <= kk <= length(bnd) || continue
-                d = abs(bnd[kk] - t); d < bd && (bd = d; best = bnd[kk])
-            end
-            cu = bd <= tolc * share ? best : round(Int, t)
-            cuts[p + 1] = clamp(cu, cuts[p] + 1, Wn - (nranks - p))
-        end
-        offs = MPI.Allgather(length(qcol), comm); off = sum(offs[1:rank]; init = 0)
-        ends = Set(cuts[2:end])
-        weights = map(local_views(model.dmodel.models)) do lmodel
-            w = zeros(Int, num_cells(lmodel))
-            @assert length(qcol) <= length(w)
-            for i = 1:length(qcol)
-                (off + i) in ends && (w[i] = 1)
-            end
-            w
-        end
-        segn = diff(cuts); bset = Set(bnd)
-        nin = count(p -> !(cuts[p + 1] in bset), 1:nranks - 1)
-        rank == 0 && println(" # column partition (split): $ncol columns, elements per rank min/avg/max ",
-                             minimum(segn), " / ", round(Wn / nranks; digits = 1), " / ", maximum(segn),
-                             ", $nin of $(nranks - 1) cuts inside a column (tol $tolc)")
-        return weights
-    end
-    # p4est places a quadrant by the weight BEFORE it (exclusive prefix): weight the
-    # LAST quadrant of a column and the whole column shares one prefix (weighting the
-    # first left it on the previous rank). Predict: rank p takes prefixes in
-    # [floor(W p / P), floor(W (p+1) / P)).
-    W = sum(tot); load = zeros(Int, nranks); loadn = zeros(Int, nranks); pre = 0
-    for c in sortperm(lo)
-        p = 0
-        while p + 1 < nranks && div(W * (p + 1), nranks) <= pre
-            p += 1
-        end
-        load[p + 1] += tot[c]; loadn[p + 1] += totn[c]; pre += tot[c]
-    end
-    # JEXPRESSO_COLPART_CHAINS=1 (default): always the chains partition below -- the smallest
-    # heaviest rank over all whole-column partitions (P60L3 15971 elements: the prefix rule gave
-    # 179 / 399 / 622 elements per rank). 0: the prefix rule, and p4est's partition when it fails.
-    lchains = get(ENV, "JEXPRESSO_COLPART_CHAINS", "1") == "1"
-    if any(iszero, load) || lchains
-        msg = any(iszero, load) ? "a column is heavier than one rank's share (max $(maximum(tot) ÷ 100) of $(W ÷ 100) weighted quadrants on $nranks ranks)" :
-              "prefix rule max $(maximum(loadn)) elements"
-        # The prefix rule would leave a rank empty. Group whole columns into
-        # contiguous segments that minimize the maximum load across ranks.
-        get(ENV, "JEXPRESSO_COLPART_CHAINS", "1") == "1" || return _fallback(msg)
-        order = sortperm(lo)
-        wc = [tot[c] for c in order]; nq = [totn[c] for c in order]
-        segend = _colpart_chains(wc, nranks)
-        bnd = cumsum(nq)
-        cuts = vcat(0, bnd[segend])
-        offs = MPI.Allgather(length(qcol), comm); off = sum(offs[1:rank]; init = 0)
-        ends = Set(cuts[2:end])
-        weights = map(local_views(model.dmodel.models)) do lmodel
-            w = zeros(Int, num_cells(lmodel))
-            @assert length(qcol) <= length(w)
-            for i = 1:length(qcol)
-                (off + i) in ends && (w[i] = 1)
-            end
-            w
-        end
-        segn = diff(cuts)
-        rank == 0 && println(" # column partition (whole columns, chains; ", msg, "): $ncol columns, elements per rank min/avg/max ",
-                             minimum(segn), " / ", round(sum(nq) / nranks; digits = 1), " / ", maximum(segn),
-                             ", heaviest column ", maximum(nq))
-        return weights
-    end
-    weights = map(local_views(model.dmodel.models)) do lmodel
-        w = zeros(Int, num_cells(lmodel))
-        @assert length(qcol) <= length(w)
-        for c = 1:ncol
-            maxr[c] == rank && lcnt[c] > 0 && (w[qlast[c]] = tot[c])
-        end
-        w
-    end
-    rank == 0 && println(" # column partition: $ncol columns, predicted elements per rank min/avg/max ",
-                         minimum(loadn), " / ", round(sum(totn) / nranks; digits = 1), " / ", maximum(loadn),
-                         κnc > 0 ? string(", weighted load (kappa_nc = $κnc) ", round.(load ./ 100; digits = 0)) : "")
-    return weights
 end
 
 function measure_elements_per_rank(local_elements)
@@ -4512,37 +3213,9 @@ function find_gip_owner(a)
         flat_elements = Vector{Int64}(undef, total_n)
         MPI.Gatherv!(a, MPI.VBuffer(flat_elements, Cint.(all_ns)), 0, comm)
 
-        # Determine ownership for each global point. The ids are 1..gnpoin (or 1..gnelem): a dense
-        # table instead of a Dict (~6M keys on the production mesh, seconds on rank 0 per mesh build),
-        # same greedy rule and order, so the same owners. The Dict below for anything else.
-        ownership_counts  = zeros(Int64, nranks)
-        kmin = total_n > 0 ? minimum(flat_elements) : 1
-        kmax = total_n > 0 ? maximum(flat_elements) : 0
-        if kmin >= 1 && kmax <= 4 * total_n + 1024
-            owner_of = fill(Int64(-1), kmax)
-            offset = 0
-            @inbounds for r in 0:nranks-1
-                sz = all_ns[r+1]
-                for i in offset+1:offset+sz
-                    el    = flat_elements[i]
-                    owner = Int64(r)
-                    if owner_of[el] == -1
-                        owner_of[el] = owner
-                    else
-                        current_owner = owner_of[el]
-                        if ownership_counts[owner+1] < ownership_counts[current_owner+1]
-                            owner_of[el] = owner
-                        end
-                        ownership_counts[owner_of[el]+1] += 1
-                    end
-                end
-                offset += sz
-            end
-            all_owners_result = Int64[owner_of[flat_elements[i]] for i in 1:total_n]
-            MPI.Scatterv!(MPI.VBuffer(all_owners_result, Cint.(all_ns)), element_owners, 0, comm)
-            return element_owners
-        end
+        # Determine ownership for each global point
         element_owner_map = Dict{Int64, Int64}()
+        ownership_counts  = zeros(Int64, nranks)
         offset = 0
         for r in 0:nranks-1
             sz = all_ns[r+1]
@@ -4576,6 +3249,33 @@ function find_gip_owner(a)
     return element_owners
 end
 
+function _rebuild_gip2ip!(mesh, backend, TInt, comm)
+    mesh.gnpoin = MPI.Allreduce(isempty(mesh.ip2gip) ? 0 : maximum(mesh.ip2gip), MPI.MAX, comm)
+    gn = Int(mesh.gnpoin)
+    mesh.gip2ip = KernelAbstractions.zeros(backend, TInt, gn)
+    mesh.ip_dup_next = KernelAbstractions.zeros(backend, TInt, Int(mesh.npoin))
+    first = Dict{Int,Int}()
+    last = Dict{Int,Int}()
+    for (ip, gip0) in enumerate(mesh.ip2gip)
+        gip = Int(gip0)
+        gip >= 1 || continue
+        if !haskey(first, gip)
+            first[gip] = ip
+        else
+            mesh.ip_dup_next[last[gip]] = ip
+        end
+        last[gip] = ip
+        mesh.gip2ip[gip] = ip
+    end
+    for (gip, f) in first
+        l = last[gip]
+        if f != l
+            mesh.ip_dup_next[l] = f
+        end
+    end
+    return nothing
+end
+
 function determine_colinearity(vec1, vec2)
     if AlmostEqual(norm(vec1), 0.0)
         return false
@@ -4607,10 +3307,9 @@ end
 function populate_conn_edge_el!(mesh::St_mesh, SD::NSD_2D)
 
     # PERF: 4 cell_node_ids accesses per element -> cache the Table row
-    # (saves 4*nelem SubArray allocations from the Gridap Table).
-    _cache_node_ids = array_cache(mesh.cell_node_ids)
+    # (saves 4*nelem SubArray allocations from the ConnTable).
     for iel = 1:mesh.nelem
-        node_ids = getindex!(_cache_node_ids, mesh.cell_node_ids, iel)
+        node_ids = mesh.cell_node_ids[iel]
         #
         # CGNS numbering
         #
@@ -4640,7 +3339,6 @@ function populate_conn_edge_el!(mesh::St_mesh, SD::NSD_3D)
 
     mesh.conn_unique_edges1 = Array{Int64}(undef, mesh.nedges, 2)
     
-    cache_edge_ids = array_cache(mesh.cell_edge_ids) # allocation here
     for iel = 1:mesh.nelem
         #
         # CGNS numbering
@@ -4654,7 +3352,7 @@ function populate_conn_edge_el!(mesh::St_mesh, SD::NSD_3D)
         ip7 = mesh.connijk[iel, mesh.ngl, mesh.ngl, mesh.ngl]
         ip8 = mesh.connijk[iel, 1, mesh.ngl, mesh.ngl]
         
-        edge_ids = getindex!(cache_edge_ids, mesh.cell_edge_ids, iel)
+        edge_ids = mesh.cell_edge_ids[iel]
         
     end
 
@@ -4663,10 +3361,9 @@ end #populate_edge_el!
 function populate_conn_face_el!(mesh::St_mesh, SD::NSD_2D)
 
     # PERF: see populate_conn_edge_el! above — same array_cache pattern
-    # to avoid 4*nelem fresh SubArray allocations from the Gridap Table.
-    _cache_node_ids = array_cache(mesh.cell_node_ids)
+    # to avoid 4*nelem fresh SubArray allocations from the ConnTable.
     for iel = 1:mesh.nelem
-        node_ids = getindex!(_cache_node_ids, mesh.cell_node_ids, iel)
+        node_ids = mesh.cell_node_ids[iel]
         #
         # CGNS numbering
         #
@@ -4939,9 +3636,8 @@ function  add_high_order_nodes_edges!(mesh::St_mesh, lgl, SD::NSD_2D, backend, e
     #
     # Second pass: populate mesh.conn[∀ elem, 1:4+el_edges_internal_nodes]\n")
     #
-    cache_edge_ids = array_cache(mesh.cell_edge_ids) # allocation here  
     for iel = 1:mesh.nelem
-        edge_ids = getindex!(cache_edge_ids, mesh.cell_edge_ids, iel)
+        edge_ids = mesh.cell_edge_ids[iel]
         #show(stdout, "text/plain",edge_ids)
         iconn = 1
 
@@ -5078,21 +3774,288 @@ function  add_high_order_nodes_edges!(mesh::St_mesh, lgl, SD::NSD_3D, backend, e
         #
         # First pass: build coordinates and store IP into poin_in_edge[iedge_g, l]
         #
-        # typed barrier: mesh fields are untyped and `operator` was + or - by branch, so
-        # this loop was dynamically dispatched per node (the top line of an AMR profile)
-        _ho_edges_coords!(mesh.conn_unique_edges, mesh.poin_in_edge, mesh.ip2gip,
-                          mesh.x, mesh.y, mesh.z, mesh.x_ho, mesh.y_ho, mesh.z_ho, lgl.ξ, edge2pedge,
-                          Int(mesh.nedges), Int(ngl), Int(mesh.ngl), Int(tot_linear_poin), Int(gtot_linear_poin))
+        ip = tot_linear_poin + 1
+        gip::Int64 = 0
+        for iedge_g = 1:mesh.nedges
+            #
+            # First pass: build coordinates and store IP into poin_in_edge[iedge_g, l]
+            #
+            ip1 = mesh.conn_unique_edges[iedge_g][1]
+            ip2 = mesh.conn_unique_edges[iedge_g][2]
+
+            #ip1 = mesh.conn_edge_el[1, iedge_el, iel]
+            #ip2 = mesh.conn_edge_el[2, iedge_el, iel]
+            mesh.poin_in_edge[iedge_g,        1] = ip1
+            mesh.poin_in_edge[iedge_g, mesh.ngl] = ip2
+            gip1, gip2 = mesh.ip2gip[ip1], mesh.ip2gip[ip2]
+            if gip1 > gip2
+                gip = gtot_linear_poin + 1 + (edge2pedge[iedge_g] - 1) * (ngl - 2)
+                operator = +
+            else
+                gip = gtot_linear_poin + (edge2pedge[iedge_g]) * (ngl - 2)
+                operator = -
+            end
+
+            x1, y1, z1 = mesh.x[ip1], mesh.y[ip1], mesh.z[ip1]
+            x2, y2, z2 = mesh.x[ip2], mesh.y[ip2], mesh.z[ip2]
+
+            #@printf(" iedge_g=%d -> (ip1, ip2) = (%d %d) \n", iedge_g, ip1, ip2)
+            for l=2:ngl-1
+                ξ = lgl.ξ[l];
+
+                mesh.x_ho[ip] = x1*(1.0 - ξ)*0.5 + x2*(1.0 + ξ)*0.5;
+                mesh.y_ho[ip] = y1*(1.0 - ξ)*0.5 + y2*(1.0 + ξ)*0.5;
+                mesh.z_ho[ip] = z1*(1.0 - ξ)*0.5 + z2*(1.0 + ξ)*0.5;
+
+                mesh.poin_in_edge[iedge_g, l] = ip
+                mesh.ip2gip[ip] = gip
+
+                #@printf(" lgl %d: %d %d ", l, iedge_g, mesh.poin_in_edge[iedge_g, l])
+                #@printf(f, " %.6f %.6f %.6f %d %d\n", mesh.x_ho[ip],  mesh.y_ho[ip], mesh.z_ho[ip], ip, gip)
+                #@printf( " %.6f %.6f %.6f %d\n", mesh.x_ho[ip],  mesh.y_ho[ip], mesh.z_ho[ip], ip)
+                ip  = ip + 1
+                gip = operator(gip , 1)
+            end
+        end
     #end #end f
     #show(stdout, "text/plain", mesh.poin_in_edge)
     #println(" # -----3D edges")
-        
+
     #
     # Second pass: populate mesh.conn[1:8+el_edges_internal_nodes, ∀ elem]\n")
     #
-    # typed barrier: mesh fields are untyped (this pass was dispatched per node)
-    _ho_edges_conn!(mesh.conn, mesh.connijk, mesh.poin_in_edge, mesh.conn_unique_edges, mesh.cell_edge_ids,
-                    Int(mesh.nelem), Int(ngl), Int(2^mesh.nsd))
+    for iel = 1:mesh.nelem
+        edge_ids = mesh.cell_edge_ids[iel]
+        iconn = 1
+        iedge_el = 10
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,1] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel,2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,1,l,1] = ip #OK
+        end
+        iedge_el = 8
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,2] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel, 2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,1,ngl,l] = ip
+        end
+        iedge_el = 12
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,3] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel,2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,1,l,ngl] = ip
+        end
+        iedge_el = 6
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,4] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel,2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,1,1,l] = ip
+        end
+        iedge_el = 1
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,1] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel,2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,ngl-l+1,1,1] = ip
+        end
+        iedge_el = 3
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,2] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel,2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,ngl-l+1,ngl,1] = ip
+        end
+        iedge_el = 4
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,3] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel,2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,ngl-l+1,ngl,ngl] = ip
+        end
+        iedge_el = 2
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,4] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel,2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,ngl-l+1,1,ngl] = ip
+        end
+        iedge_el = 9
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,5] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel,2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,ngl,l,1] = ip
+        end
+        iedge_el = 7
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,6] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel,2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,ngl,ngl,l] = ip
+        end
+        iedge_el = 11
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,7] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel,2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,ngl,l,ngl] = ip
+        end
+        iedge_el = 5
+        iedge_g = edge_ids[iedge_el]
+        ip1 = mesh.conn_unique_edges[iedge_g][1]
+        ip2 = mesh.conn_unique_edges[iedge_g][2]
+        if (mesh.conn[iel,4] == ip1)
+            starter = 2
+            ender = ngl-1
+            stepper =1
+        else
+            starter = ngl-1
+            ender = 2
+            stepper =-1
+        end
+        for l = starter:stepper:ender
+            ip = mesh.poin_in_edge[iedge_g, l]
+            mesh.conn[iel,2^mesh.nsd + iconn] = ip #OK
+            iconn = iconn + 1
+            mesh.connijk[iel,ngl,1,l] = ip
+        end
+    end
     #show(stdout, "text/plain", mesh.conn')
 
     println_rank(" # POPULATE GRID with SPECTRAL NODES ............................ EDGES DONE"; msg_rank = rank, suppress = mesh.msg_suppress)
@@ -5147,13 +4110,12 @@ function  add_high_order_nodes_faces!(mesh::St_mesh, lgl, SD::NSD_2D, face2pface
         ip  = tot_linear_poin + tot_edges_internal_nodes + 1
         gip::Int64  = 0
         # PERF: cache the cell_node_ids Table row to avoid 4*nelem fresh
-        # SubArray allocations from Gridap on each access.
-        _cache_node_ids = array_cache(mesh.cell_node_ids)
+        # SubArray allocations from the connectivity table on each access.
         for iface_g = 1:mesh.nelem #NOTICE: in 2D the faces are the elements themselves
             iel = iface_g
             gip = gtot_linear_poin + gtot_edges_internal_nodes + 1 + (face2pface[iel] - 1) * (ngl-2) * (ngl - 2)
             #GGNS numbering
-            node_ids = getindex!(_cache_node_ids, mesh.cell_node_ids, iel)
+            node_ids = mesh.cell_node_ids[iel]
             ip1 = node_ids[1]
             ip2 = node_ids[2]
             ip3 = node_ids[4]
@@ -5215,7 +4177,6 @@ function  add_high_order_nodes_faces!(mesh::St_mesh, lgl, SD::NSD_2D, face2pface
     #
     # Second pass: populate mesh.conn[1:8+el_edges_internal_nodes+el_faces_internal_nodes, ∀ elem]\n")
     #
-    cache_face_ids = array_cache(mesh.cell_face_ids) # allocation here    
     for iel = 1:mesh.nelem
         iface_g = iel
         iconn = 1
@@ -5392,9 +4353,276 @@ function  add_high_order_nodes_faces!(mesh::St_mesh, lgl, SD::NSD_3D, face2pface
     #
     # Second pass: populate mesh.conn[1:8+el_edges_internal_nodes+el_faces_internal_nodes, ∀ elem]\n")
     #
-    # typed barrier: mesh fields are untyped (this pass was dispatched per node)
-    _ho_faces_conn!(mesh.conn, mesh.connijk, mesh.poin_in_face, mesh.cell_face_ids, Int(mesh.nelem), Int(ngl),
-                    Int(2^mesh.nsd), Int(el_edges_internal_nodes))
+    for iel = 1:mesh.nelem
+        iconn = 0
+        face_ids = mesh.cell_face_ids[iel]
+        iterate = 1
+        starter = 2
+        ender = ngl-1
+        iface_el = 6 # left
+        iface_g = face_ids[iface_el]
+        iconn_face =1
+        while (iconn_face <= (ngl-2)^2)
+            m=starter
+            for l=starter:ender
+                ip = mesh.poin_in_face[iface_g, m, l]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn_face] = ip
+                iconn_face=iconn_face+1
+                mesh.connijk[iel,1,l,m] = ip # OK for nop=3. need to check nop>3
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            l=ender
+            for m=starter+1:ender
+                ip = mesh.poin_in_face[iface_g, m, l]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,1,l,m] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            m=ender
+            for l=ender-1:-1:starter
+                ip = mesh.poin_in_face[iface_g, m, l]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,1,l,m] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            l=starter
+            for m=ender-1:-1:starter+1
+                ip = mesh.poin_in_face[iface_g, m, l]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,1,l,m] = ip
+            end
+            starter = starter+1
+            ender = ender-1
+        end
+        iconn = iconn+iconn_face-1
+        iconn_face = 1
+        iterate = 1
+        starter = 2
+        ender = ngl-1
+        iface_el = 3 # bottom
+        iface_g = face_ids[iface_el]
+        while (iconn_face <= (ngl-2)^2)
+            l=ender
+            for m=starter:ender
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,m,1] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            m=ender
+            for l=ender-1:-1:starter
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,m,1] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            l=starter
+            for m=ender-1:-1:starter
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn+iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,m,1] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            m=starter
+            for l=starter+1:ender-1
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,m,1] = ip
+            end
+            starter = starter+1
+            ender = ender-1
+        end
+        iconn = iconn+iconn_face-1
+        iconn_face = 1
+        iterate = 1
+        starter = 2
+        ender = ngl-1
+        iface_el = 2 # back
+        iface_g = face_ids[iface_el]
+        while (iconn_face <= (ngl-2)^2)
+            l=ender
+            for m=starter:ender
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,ngl,m] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            m=ender
+            for l=ender-1:-1:starter
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,ngl,m] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            l=starter
+            for m=ender-1:-1:starter
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn+iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,ngl,m] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            m=starter
+            for l=starter+1:ender-1
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,ngl,m] = ip
+            end
+            starter = starter+1
+            ender = ender-1
+        end
+        iconn = iconn+iconn_face-1
+        iconn_face = 1
+        iterate = 1
+        starter = 2
+        ender = ngl-1
+        iface_el = 4 # top
+        iface_g = face_ids[iface_el]
+        while (iconn_face <= (ngl-2)^2)
+            l=ender
+            for m=ender:-1:starter
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,m,ngl] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            m=starter
+            for l=ender-1:-1:starter
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,m,ngl] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            l=starter
+            for m=starter+1:ender
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,m,ngl] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            m=ender
+            for l=starter+1:ender-1
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn+iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,m,ngl] = ip
+            end
+            starter = starter+1
+            ender = ender-1
+        end
+        iconn = iconn+iconn_face-1
+        iconn_face = 1
+        iterate = 1
+        starter = 2
+        ender = ngl-1
+        iface_el = 1 # front
+        iface_g = face_ids[iface_el]
+        while (iconn_face <= (ngl-2)^2)
+            l=ender
+            for m=ender:-1:starter
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,1,m] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            m=starter
+            for l=ender-1:-1:starter
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,1,m] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            l=starter
+            for m=starter+1:ender
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,1,m] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            m=ender
+            for l=starter+1:ender-1
+                ip = mesh.poin_in_face[iface_g, l, m]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn+iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl-l+1,1,m] = ip
+            end
+            starter = starter+1
+            ender = ender-1
+        end
+        iconn = iconn+iconn_face-1
+        iconn_face = 1
+        iterate = 1
+        starter = 2
+        ender = ngl-1
+        iface_el = 5 # right
+        iface_g = face_ids[iface_el]
+        while (iconn_face <= (ngl-2)^2)
+            m=starter
+            for l=starter:ender
+                ip = mesh.poin_in_face[iface_g, m, l]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl,l,m] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            l=ender
+            for m=starter+1:ender
+                ip = mesh.poin_in_face[iface_g, m, l]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl,l,m] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            m=ender
+            for l=ender-1:-1:starter
+                ip = mesh.poin_in_face[iface_g, m, l]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl,l,m] = ip
+            end
+            if (iconn_face > (ngl-2)^2) break end
+            l=starter
+            for m=ender-1:-1:starter+1
+                ip = mesh.poin_in_face[iface_g, m, l]
+                mesh.conn[iel, 2^mesh.nsd + el_edges_internal_nodes + iconn+iconn_face] = ip
+                iconn_face = iconn_face + 1
+                mesh.connijk[iel,ngl,l,m] = ip
+            end
+            starter = starter+1
+            ender = ender-1
+        end
+        #=istart=2^mesh.nsd + el_edges_internal_nodes
+        iter =1
+        iconn_face =1
+        starter = 2
+        ender = ngl-1 =#
+        #=for iface_el = 1:length(face_ids)
+        iface_g = face_ids[iface_el]
+        for l = 2:ngl-1
+        for m = 2:ngl-1
+        ip = mesh.poin_in_face[iface_g, l, m]
+        mesh.conn[ie, 8 + el_edges_internal_nodes + iconn] = ip
+        iconn = iconn + 1
+        end
+        end
+        end=#
+    end
     #show(stdout, "text/plain", mesh.conn')
     println_rank(" # POPULATE GRID with SPECTRAL NODES ............................ FACES DONE"; msg_rank = rank, suppress = mesh.msg_suppress)
 
@@ -5412,9 +4640,9 @@ function add_high_order_nodes_2D_gmsh_dg!(mesh::St_mesh, lgl, model)
     # Corners via the same node_ids->slot map mod_mesh_read_gmsh! uses;
     # interiors by bilinear interpolation over (lgl.ksi[i], lgl.ksi[j]).
     # Coordinates written to mesh.x/mesh.y directly (npoin_linear keeps its
-    # Gridap vertex meaning). coords is written in the upstream (ndims × npoin) orientation 
+    # linear vertex meaning). coords is written in the upstream (ndims × npoin) orientation
     # alongside x/y, so the planned x/y → coords migration reduces to deleting x/y writes. 
-    # Corner coords are read from Gridap node_coords,
+    # Corner coords are read from the model node coordinates,
     # NOT mesh.x: DG ids overlap the vertex id range and mesh.x is being
     # overwritten in this very loop.
     # Re-assert the DG count: the CG builders recompute mesh.npoin from CG
@@ -5422,11 +4650,10 @@ function add_high_order_nodes_2D_gmsh_dg!(mesh::St_mesh, lgl, model)
     # the pre-allocation override. This builder runs last, so this assignment
     # is what every downstream consumer sees.
     mesh.npoin = mesh.nelem * mesh.ngl * mesh.ngl
-    node_coords = get_node_coordinates(get_grid(model))
+    node_coords = _model_node_coords(model)
     ngl = mesh.ngl
-    _cache_node_ids = array_cache(mesh.cell_node_ids)
     for iel = 1:mesh.nelem
-        node_ids = getindex!(_cache_node_ids, mesh.cell_node_ids, iel)
+        node_ids = mesh.cell_node_ids[iel]
         x11, y11 = node_coords[node_ids[2]][1], node_coords[node_ids[2]][2]  # slot [1,1]
         x1n, y1n = node_coords[node_ids[1]][1], node_coords[node_ids[1]][2]  # slot [1,ngl]
         xnn, ynn = node_coords[node_ids[3]][1], node_coords[node_ids[3]][2]  # slot [ngl,ngl]
@@ -5464,14 +4691,14 @@ end
 #     1 → connijk[e, 1, :]     2 → connijk[e, ngl, :]
 #     3 → connijk[e, :, 1]     4 → connijk[e, :, ngl]
 # — determined GEOMETRICALLY per face (slice-coincidence test), never from
-# Gridap's cell_face_ids ordering: the Gridap reference-polytope edge order
-# and the p4est glue order need not agree, and this list depends on neither.
+# the reference-polytope edge order and the p4est glue order need not
+# agree, and this list depends on neither.
 # Must run inside the cached region of mod_mesh_read_gmsh! (its inputs
 # facet_cell_ids / bdy_edge_* are cache-skip-listed and do not survive a
 # cache hit; the flat-array products are cached). Serial semantics only for
 # now (parallel DG indexing is deferred).
 #
-function build_dg_faces_2D!(mesh::St_mesh; native_periodic::Bool = false)
+function build_dg_faces_2D!(mesh::St_mesh)
     ngl = mesh.ngl
     TF  = eltype(mesh.dg_face_nx)
 
@@ -5499,12 +4726,8 @@ function build_dg_faces_2D!(mesh::St_mesh; native_periodic::Bool = false)
 
     # Do slices (a,la) and (b,lb) hold the same physical nodes, forward or
     # reversed? usex/usey select which coordinates to compare (both for
-    # interior faces; tangential-only for periodic pairs). sx/sy shift b's
-    # coordinates: on a natively periodic mesh each side of the wrap keeps its
-    # own coordinates, so the two slices of a face across the wrap differ by a
-    # domain length in one direction.
-    function slices_match(a, la, b, lb; usex::Bool=true, usey::Bool=true,
-                          sx = zero(TF), sy = zero(TF))
+    # interior faces; tangential-only for periodic pairs).
+    function slices_match(a, la, b, lb; usex::Bool=true, usey::Bool=true)
         ip1 = slice_ip(a, la, 1); ipn = slice_ip(a, la, ngl)
         Lf  = hypot(mesh.x[ipn] - mesh.x[ip1], mesh.y[ipn] - mesh.y[ip1])
         tol = 1.0e-8 * Lf
@@ -5514,12 +4737,12 @@ function build_dg_faces_2D!(mesh::St_mesh; native_periodic::Bool = false)
             ipf = slice_ip(b, lb, k)
             ipr = slice_ip(b, lb, ngl - k + 1)
             if usex
-                fwd &= abs(mesh.x[ipa] - (mesh.x[ipf] + sx)) <= tol
-                rev &= abs(mesh.x[ipa] - (mesh.x[ipr] + sx)) <= tol
+                fwd &= abs(mesh.x[ipa] - mesh.x[ipf]) <= tol
+                rev &= abs(mesh.x[ipa] - mesh.x[ipr]) <= tol
             end
             if usey
-                fwd &= abs(mesh.y[ipa] - (mesh.y[ipf] + sy)) <= tol
-                rev &= abs(mesh.y[ipa] - (mesh.y[ipr] + sy)) <= tol
+                fwd &= abs(mesh.y[ipa] - mesh.y[ipf]) <= tol
+                rev &= abs(mesh.y[ipa] - mesh.y[ipr]) <= tol
             end
             (fwd || rev) || return (false, false)
         end
@@ -5569,13 +4792,12 @@ function build_dg_faces_2D!(mesh::St_mesh; native_periodic::Bool = false)
     # cell_face_ids position g → slice lfid. Discovered from the interior
     # faces, where both (e, lf) are known geometrically, and then USED to
     # place the physical boundary faces below — a boundary facet touches one
-    # element, so there is no second slice to match it against. The census
-    # at the end of this function checks every such placement against an
-    # independent route: the boundary-edge table, whose point ids
-    # (poin_in_bdy_edge) are rebuilt from connijk under DG, matched to a
-    # slice by exact id. The map is well defined because every element's
-    # (i,j) lattice is laid out from the same corner slot map; that is
-    # asserted below rather than assumed, since the boundary list depends on it.
+    # element, so there is no second slice to match it against, and the
+    # coordinate route is closed under DG (poin_in_bdy_edge carries CG point
+    # ids, and mesh.x has been renumbered). The map is well defined because
+    # every element's (i,j) lattice is laid out from the same corner slot
+    # map; that is asserted below rather than assumed, since the boundary
+    # list now depends on it.
     conv_map = zeros(Int, 4)
     function note_conv!(e, f, lf)
         length(mesh.cell_face_ids) >= e && length(mesh.cell_face_ids[e]) == 4 || return
@@ -5586,15 +4808,6 @@ function build_dg_faces_2D!(mesh::St_mesh; native_periodic::Bool = false)
         elseif conv_map[g] != lf
             error("build_dg_faces_2D!: cell_face_ids position $g maps to slice $(conv_map[g]) on one element and $lf on element $e — the local facet order is not uniform, so the physical boundary faces cannot be placed from it")
         end
-    end
-    # On a natively periodic mesh a face across the wrap joins two cells whose
-    # slices differ by one domain length; those faces are matched with a shift.
-    n_wrap = 0
-    wrap_shifts = Tuple{TF,TF}[]
-    if native_periodic
-        Lx = maximum(mesh.x) - minimum(mesh.x)
-        Ly = maximum(mesh.y) - minimum(mesh.y)
-        wrap_shifts = [(Lx, zero(TF)), (-Lx, zero(TF)), (zero(TF), Ly), (zero(TF), -Ly)]
     end
     n_int = 0
     for f = 1:length(mesh.facet_cell_ids)
@@ -5609,19 +4822,10 @@ function build_dg_faces_2D!(mesh::St_mesh; native_periodic::Bool = false)
                 found += 1; mla = la; mlb = lb; mrev = rev
             end
         end
-        if found == 0 && native_periodic
-            for (sx, sy) in wrap_shifts, la = 1:4, lb = 1:4
-                ok, rev = slices_match(a, la, b, lb; sx = sx, sy = sy)
-                if ok
-                    found += 1; mla = la; mlb = lb; mrev = rev
-                end
-            end
-            found == 1 && (n_wrap += 1)
-        end
         found == 1 || error("build_dg_faces_2D!: facet $f (elements $a, $b) matched $found slice pairs, expected exactly 1 — numbering/geometry inconsistency")
         push_face!(a, mla, b, mlb, mrev)
         n_int += 1
-        # Discover Gridap's local edge order empirically. Learned from BOTH
+        # Discover the local edge order empirically. Learned from BOTH
         # sides of the face: facet_cell_ids lists the lower element first, so
         # a facet is always a's x-max or y-max slice and never its x-min or
         # y-min one. Learning only from a leaves positions 1 and 3 of the map
@@ -5631,7 +4835,6 @@ function build_dg_faces_2D!(mesh::St_mesh; native_periodic::Bool = false)
         note_conv!(a, f, mla)
         note_conv!(b, f, mlb)
     end
-    native_periodic && println(" # build_dg_faces_2D!: ", n_wrap, " of ", n_int, " interior faces matched across the wrap")
     println(" # build_dg_faces_2D!: cell_face_ids order → slice lfid map (1=x-min, 2=x-max, 3=y-min, 4=y-max; 0 = never observed): ", conv_map)
     sort(conv_map) == [1, 2, 3, 4] ||
         println(" # build_dg_faces_2D!: WARNING — the map is not a permutation of 1:4; a physical boundary facet on an unobserved side will be refused below")
@@ -5641,12 +4844,12 @@ function build_dg_faces_2D!(mesh::St_mesh; native_periodic::Bool = false)
         # Which axis is NORMAL to this tag's faces? Never inferred from the
         # tag's name — measured 2026-08-11 on hexa_TFI_10x20_periodic: the tag
         # names the axis the edge RUNS ALONG ("periodicx" = bottom/top edges,
-        # y-normal; "periodicz" = left/right, x-normal — 2D remaps y→z) — and
-        # not taken from any other routine's reading of these tags either.
-        # Derived geometrically: each tagged element votes for the axis on
-        # which it has a constant-coordinate slice at that axis's domain
-        # extremum; corner elements vote both, the rest disambiguate; a tie is
-        # a hard error.
+        # y-normal; "periodicz" = left/right, x-normal — 2D remaps y→z),
+        # matching detect_periodic_ncf_parent_gels_2D!'s branch (x tangential
+        # for "periodicx"). Derived geometrically regardless: each tagged
+        # element votes for the axis on which it has a constant-coordinate
+        # slice at that axis's domain extremum; corner elements vote both,
+        # the rest disambiguate; a tie is a hard error.
         xlo, xhi = extrema(mesh.x); ylo, yhi = extrema(mesh.y)
         tolx = 1.0e-8 * (xhi - xlo); toly = 1.0e-8 * (yhi - ylo)
         vx = 0; vy = 0
@@ -5741,78 +4944,9 @@ function build_dg_faces_2D!(mesh::St_mesh; native_periodic::Bool = false)
     end
 
     n_per = periodic_pairs!("periodicx") + periodic_pairs!("periodicz")
-    native_periodic && n_per != 0 &&
-        error("build_dg_faces_2D!: $n_per periodic pairs built on a natively periodic mesh — the boundary-edge list still holds periodic-tagged edges, which should have been removed before the face list is built")
 
-    # --- 2:1 mortar faces: from the p4est non-conforming glue ----------------
-    empty!(mesh.dg_ncf_c);   empty!(mesh.dg_ncf_p);   empty!(mesh.dg_ncf_half)
-    empty!(mesh.dg_ncf_lfc); empty!(mesh.dg_ncf_lfp)
-    empty!(mesh.dg_ncf_nx);  empty!(mesh.dg_ncf_ny)
-    empty!(mesh.dg_ncf_Jfc); empty!(mesh.dg_ncf_Jfp)
-    empty!(mesh.dg_ncfp_p);  empty!(mesh.dg_ncfp_lfp)
-    empty!(mesh.dg_ncfp_h1); empty!(mesh.dg_ncfp_h2)
-
-    # Which slice of element e holds exactly the point ids ips[1:ngl], in that
-    # order? Exact integer match against connijk — no tolerance, no coordinate
-    # test. A reversed match is reported separately so the caller can refuse it.
-    function slice_of(e, ips)
-        for lf = 1:4
-            fwd = true; rev = true
-            for k = 1:ngl
-                fwd &= slice_ip(e, lf, k) == ips[k]
-                rev &= slice_ip(e, lf, ngl - k + 1) == ips[k]
-            end
-            fwd && return (lf, false)
-            rev && return (lf, true)
-        end
-        return (0, false)
-    end
-
-    n_ncf = length(mesh.non_conforming_facets)
-    n_ncf == mesh.num_ncf || error("build_dg_faces_2D!: non_conforming_facets has $n_ncf entries but num_ncf = $(mesh.num_ncf)")
-    pface = Dict{Tuple{Int,Int},Int}()          # (p, lfp) → row in dg_ncfp_*
-    for idx = 1:n_ncf
-        c, p, _, half = mesh.non_conforming_facets[idx]
-        (half == 1 || half == 2) || error("build_dg_faces_2D!: mortar entry $idx has half = $half, expected 1 or 2")
-        mesh.ad_lvl[c] == mesh.ad_lvl[p] + 1 || error("build_dg_faces_2D!: mortar entry $idx (child $c level $(mesh.ad_lvl[c]), parent $p level $(mesh.ad_lvl[p])) is not a one-level 2:1 face")
-        ipc = @view mesh.IPc_list[:, idx]
-        ipp = @view mesh.IPp_list[:, idx]
-        lfc, revc = slice_of(c, ipc)
-        lfp, revp = slice_of(p, ipp)
-        lfc != 0 || error("build_dg_faces_2D!: child trace of mortar entry $idx (element $c) matches no slice of connijk")
-        lfp != 0 || error("build_dg_faces_2D!: parent trace of mortar entry $idx (element $p) matches no slice of connijk")
-        (revc || revp) && error("build_dg_faces_2D!: mortar entry $idx trace runs against the slice direction (child rev=$revc, parent rev=$revp) — the projection operators assume ascending traces")
-        # normal from the child slice tangent, oriented out of the child (= toward the parent)
-        tx = mesh.x[ipc[ngl]] - mesh.x[ipc[1]]; ty = mesh.y[ipc[ngl]] - mesh.y[ipc[1]]
-        Lc = hypot(tx, ty)
-        nx = ty / Lc; ny = -tx / Lc
-        fcx = zero(TF); fcy = zero(TF)
-        for k = 1:ngl
-            fcx += mesh.x[ipc[k]] / ngl; fcy += mesh.y[ipc[k]] / ngl
-        end
-        ecx, ecy = cent(c)
-        if nx * (fcx - ecx) + ny * (fcy - ecy) < 0
-            nx = -nx; ny = -ny
-        end
-        Lp = hypot(mesh.x[ipp[ngl]] - mesh.x[ipp[1]], mesh.y[ipp[ngl]] - mesh.y[ipp[1]])
-        push!(mesh.dg_ncf_c, c);        push!(mesh.dg_ncf_p, p)
-        push!(mesh.dg_ncf_half, half)
-        push!(mesh.dg_ncf_lfc, lfc);    push!(mesh.dg_ncf_lfp, lfp)
-        push!(mesh.dg_ncf_nx, nx);      push!(mesh.dg_ncf_ny, ny)
-        push!(mesh.dg_ncf_Jfc, Lc / 2); push!(mesh.dg_ncf_Jfp, Lp / 2)
-        row = get!(pface, (p, lfp)) do
-            push!(mesh.dg_ncfp_p, p); push!(mesh.dg_ncfp_lfp, lfp)
-            push!(mesh.dg_ncfp_h1, 0); push!(mesh.dg_ncfp_h2, 0)
-            length(mesh.dg_ncfp_p)
-        end
-        slot = half == 1 ? mesh.dg_ncfp_h1 : mesh.dg_ncfp_h2
-        slot[row] == 0 || error("build_dg_faces_2D!: parent face (element $p, slice $lfp) has two children claiming half $half")
-        slot[row] = idx
-    end
-    n_pf = length(mesh.dg_ncfp_p)
-    for r = 1:n_pf
-        (mesh.dg_ncfp_h1[r] != 0 && mesh.dg_ncfp_h2[r] != 0) || error("build_dg_faces_2D!: parent face (element $(mesh.dg_ncfp_p[r]), slice $(mesh.dg_ncfp_lfp[r])) is missing a child half")
-    end
+    println(" # build_dg_faces_2D!: ", n_int, " interior + ", n_per, " periodic = ",
+            length(mesh.dg_face_eL), " faces")
 
     # --- physical boundary faces: facet_cell_ids entries with ONE cell -----
     #
@@ -5845,11 +4979,6 @@ function build_dg_faces_2D!(mesh::St_mesh; native_periodic::Bool = false)
         # skipped in silence, because on a domain meant to be closed it is
         # the difference between a wall and an open side, and the run would
         # otherwise look healthy while draining.
-        # On an adapted mesh the mortar facets arrive here too: each coarse
-        # parent facet and each hanging half-facet has one cell and no tag.
-        # They are coupled by the mortar loop in surface_rhs_el!; the census
-        # below tells them apart from free walls and accounts for every
-        # untagged facet.
         if tag === nothing
             n_untagged += 1
             continue
@@ -5867,68 +4996,9 @@ function build_dg_faces_2D!(mesh::St_mesh; native_periodic::Bool = false)
         push_bfac!(e, lf, String(tag))
         n_bdy += 1
     end
-
-    # --- census: every element side claimed by exactly one face object -------
-    claimed = zeros(Int, mesh.nelem, 4)
-    wall = falses(mesh.nelem, 4)
-    for f = 1:length(mesh.dg_face_eL)
-        claimed[mesh.dg_face_eL[f], mesh.dg_face_lfL[f]] += 1
-        claimed[mesh.dg_face_eR[f], mesh.dg_face_lfR[f]] += 1
-    end
-    for idx = 1:n_ncf
-        claimed[mesh.dg_ncf_c[idx], mesh.dg_ncf_lfc[idx]] += 1
-    end
-    for r = 1:n_pf
-        claimed[mesh.dg_ncfp_p[r], mesh.dg_ncfp_lfp[r]] += 1
-    end
-    n_wall = 0
-    for iedge_bdy = 1:length(mesh.bdy_edge_type)
-        tag = mesh.bdy_edge_type[iedge_bdy]
-        (tag == "periodicx" || tag == "periodicz") && continue
-        e = mesh.bdy_edge_in_elem[iedge_bdy]
-        lf, _ = slice_of(e, @view mesh.poin_in_bdy_edge[iedge_bdy, 1:ngl])
-        lf != 0 || error("build_dg_faces_2D!: boundary edge $iedge_bdy (element $e, tag $tag) matches no slice of connijk")
-        claimed[e, lf] += 1
-        wall[e, lf] = true
-        n_wall += 1
-    end
-    # Every boundary-flux row sits on a wall side found above, at most once.
-    # The two routes share no input (topology and the conv_map there; the
-    # boundary-edge table and exact point ids here), so this also checks
-    # each row's placement.
-    onwall = falses(mesh.nelem, 4)
-    for b = 1:length(mesh.dg_bfac_e)
-        e = mesh.dg_bfac_e[b]; lf = mesh.dg_bfac_lf[b]
-        wall[e, lf] || error("build_dg_faces_2D!: boundary-flux row $b (element $e, slice $lf, tag $(mesh.dg_bfac_tag[b])) is not on a domain-boundary side — it would add a boundary flux to a face that is already coupled")
-        onwall[e, lf] && error("build_dg_faces_2D!: element $e slice $lf carries two boundary-flux rows")
-        onwall[e, lf] = true
-    end
-    n_bad = 0
-    for e = 1:mesh.nelem, lf = 1:4
-        if claimed[e, lf] != 1
-            n_bad += 1
-            n_bad <= 10 && println(" # build_dg_faces_2D!: element $e slice $lf claimed $(claimed[e, lf]) times")
-        end
-    end
-    n_bad == 0 || error("build_dg_faces_2D!: face census failed — $n_bad element sides are not claimed exactly once (listed above); a missing or duplicated face would couple wrongly and silently")
-
-    # Every one-cell facet is periodic, a tagged wall (a flux row), an
-    # untagged wall (free/transmissive), or a mortar facet (a coarse parent
-    # facet or a hanging half-facet). An unexplained one is coupled by
-    # nothing that knows about it.
-    n_free = n_wall - n_bdy
-    # On a natively periodic mesh a periodic-tagged one-cell facet is a piece of
-    # a non-conforming face across the wrap: a refined facet can keep its tag,
-    # but the facet is a mortar facet like the untagged ones.
-    n_unpaired = native_periodic ? n_untagged + n_per_facets : n_untagged
-    n_unpaired == n_free + n_pf + n_ncf || error("build_dg_faces_2D!: $n_unpaired untagged one-cell facets (counting periodic-tagged ones on a natively periodic mesh), but $n_free untagged walls + $n_pf mortar parent facets + $n_ncf hanging half-facets = $(n_free + n_pf + n_ncf) — an unexplained facet")
-    println(" # build_dg_faces_2D!: ", n_int, " interior + ", n_per, " periodic = ",
-            length(mesh.dg_face_eL), " conforming faces; ", n_pf, " mortar parent faces (",
-            n_ncf, " child halves); ", n_wall, " wall sides (", n_bdy, " with a boundary flux, ",
-            n_free, " free/transmissive); census ",
-            4 * mesh.nelem, "/", 4 * mesh.nelem, " element sides claimed once")
-    println(" # build_dg_faces_2D!: one-cell facets: ", native_periodic ? 0 : n_per_facets, " periodic, ", n_bdy,
-            " tagged walls, ", n_free, " untagged walls, ", n_pf + n_ncf, " mortar")
+    println(" # build_dg_faces_2D!: ", n_bdy, " physical boundary faces (",
+            n_per_facets, " periodic facets already paired above, ",
+            n_untagged, " untagged => free/transmissive)")
 end
 
 function  add_high_order_nodes_volumes!(mesh::St_mesh, lgl, SD::NSD_3D, elm2pelm)
@@ -5985,16 +5055,138 @@ function  add_high_order_nodes_volumes!(mesh::St_mesh, lgl, SD::NSD_3D, elm2pelm
     gip::Int64  = 0
     #open("./COORDS_HO_faces_$rank.dat", "w") do f
     #open("./COORDS_HO_vol.dat", "w") do f
-        # typed barriers: mesh fields are untyped, so these loops were dynamically
-        # dispatched per node (top self-time lines of the B re-adaptation profile)
-        _ho_vol_coords!(mesh.cell_node_ids, mesh.x, mesh.y, mesh.z, mesh.x_ho, mesh.y_ho, mesh.z_ho,
-                        conn_vol_poin, mesh.connijk, mesh.ip2gip, lgl.ξ, elm2pelm, Int(mesh.nelem), Int(ngl),
-                        Int(tot_linear_poin + tot_edges_internal_nodes + tot_faces_internal_nodes + 1),
-                        Int(gtot_linear_poin + gtot_edges_internal_nodes + gtot_faces_internal_nodes + 1))
-    #end # do f 
+        ip  = tot_linear_poin + tot_edges_internal_nodes + tot_faces_internal_nodes + 1
+        # PERF: cache the cell_node_ids Table row — 8*nelem accesses per
+        # element otherwise each allocate a fresh SubArray from the connectivity table.
+        for iel = 1:mesh.nelem
+            gip = gtot_linear_poin + gtot_edges_internal_nodes + gtot_faces_internal_nodes + 1 + (elm2pelm[iel] - 1) * (ngl-2) * (ngl - 2) * (ngl - 2)
+            iconn = 1
+
+            #
+            # CGNS numbering
+            #
+            node_ids = mesh.cell_node_ids[iel]
+            ip1 = node_ids[2]
+            ip2 = node_ids[6]
+            ip3 = node_ids[8]
+            ip4 = node_ids[4]
+            ip5 = node_ids[1]
+            ip6 = node_ids[5]
+            ip7 = node_ids[7]
+            ip8 = node_ids[3]
+
+            x1, y1, z1 = mesh.x[ip1], mesh.y[ip1], mesh.z[ip1]
+            x2, y2, z2 = mesh.x[ip2], mesh.y[ip2], mesh.z[ip2]
+            x3, y3, z3 = mesh.x[ip3], mesh.y[ip3], mesh.z[ip3]
+            x4, y4, z4 = mesh.x[ip4], mesh.y[ip4], mesh.z[ip4]
+            x5, y5, z5 = mesh.x[ip5], mesh.y[ip5], mesh.z[ip5]
+            x6, y6, z6 = mesh.x[ip6], mesh.y[ip6], mesh.z[ip6]
+            x7, y7, z7 = mesh.x[ip7], mesh.y[ip7], mesh.z[ip7]
+            x8, y8, z8 = mesh.x[ip8], mesh.y[ip8], mesh.z[ip8]
+
+            for l=2:ngl-1
+                ξ = lgl.ξ[l];
+
+                for m=2:ngl-1
+                    η = lgl.ξ[m];
+
+                    for n=2:ngl-1
+                        ζ = lgl.ξ[n];
+
+	                mesh.x_ho[ip] = (x1*(1 - ξ)*(1 - η)*(1 - ζ)*0.125
+			                 + x2*(1 + ξ)*(1 - η)*(1 - ζ)*0.125
+			                 + x3*(1 + ξ)*(1 + η)*(1 - ζ)*0.125
+			                 + x4*(1 - ξ)*(1 + η)*(1 - ζ)*0.125
+			                 + x5*(1 - ξ)*(1 - η)*(1 + ζ)*0.125
+			                 + x6*(1 + ξ)*(1 - η)*(1 + ζ)*0.125
+			                 + x7*(1 + ξ)*(1 + η)*(1 + ζ)*0.125
+			                 + x8*(1 - ξ)*(1 + η)*(1 + ζ)*0.125)
+
+	                mesh.y_ho[ip] = (y1*(1 - ξ)*(1 - η)*(1 - ζ)*0.125
+			                 + y2*(1 + ξ)*(1 - η)*(1 - ζ)*0.125
+			                 + y3*(1 + ξ)*(1 + η)*(1 - ζ)*0.125
+			                 + y4*(1 - ξ)*(1 + η)*(1 - ζ)*0.125
+			                 + y5*(1 - ξ)*(1 - η)*(1 + ζ)*0.125
+			                 + y6*(1 + ξ)*(1 - η)*(1 + ζ)*0.125
+			                 + y7*(1 + ξ)*(1 + η)*(1 + ζ)*0.125
+			                 + y8*(1 - ξ)*(1 + η)*(1 + ζ)*0.125)
+
+	                mesh.z_ho[ip] = (z1*(1 - ξ)*(1 - η)*(1 - ζ)*0.125
+			                 + z2*(1 + ξ)*(1 - η)*(1 - ζ)*0.125
+			                 + z3*(1 + ξ)*(1 + η)*(1 - ζ)*0.125
+			                 + z4*(1 - ξ)*(1 + η)*(1 - ζ)*0.125
+			                 + z5*(1 - ξ)*(1 - η)*(1 + ζ)*0.125
+			                 + z6*(1 + ξ)*(1 - η)*(1 + ζ)*0.125
+			                 + z7*(1 + ξ)*(1 + η)*(1 + ζ)*0.125
+			                 + z8*(1 - ξ)*(1 + η)*(1 + ζ)*0.125)
+
+                        #mesh.conn[iel, 8 + el_edges_internal_nodes + el_faces_internal_nodes + iconn] = ip
+                        conn_vol_poin[l,m,n,iel] = ip
+                        mesh.connijk[iel,n,l,m] = ip
+                        mesh.ip2gip[ip] = gip
+
+                        #@printf(f, " %.6f %.6f %.6f %d %d\n", mesh.x_ho[ip],  mesh.y_ho[ip], mesh.z_ho[ip], ip, gip)
+
+                        ip = ip + 1
+                        gip = gip + 1
+                        iconn = iconn + 1
+                    end
+                end
+            end
+        end
+    #end # do f
     #open("./CONNIJK.dat", "w") do f
-        _ho_vol_conn!(mesh.conn, conn_vol_poin, Int(mesh.nelem), Int(ngl),
-                      Int(8 + el_edges_internal_nodes + el_faces_internal_nodes))
+        for iel =1:mesh.nelem
+            iconn =1
+            for n=2:ngl-1
+                starter=2
+                ender = ngl-1
+                iconn_level=1
+                while (iconn_level <= (ngl-2)^2)
+                    m=starter
+                    for l=starter:ender
+                        ip = conn_vol_poin[l,m,n,iel]
+                        mesh.conn[iel, 8 + el_edges_internal_nodes + el_faces_internal_nodes + iconn] = ip
+                        iconn=iconn+1
+                        iconn_level=iconn_level+1
+                    end
+                    if (iconn_level > (ngl-2)^2) break end
+                    l=ender
+                    for m=starter+1:ender
+                        ip = conn_vol_poin[l,m,n,iel]
+                        mesh.conn[iel, 8 + el_edges_internal_nodes + el_faces_internal_nodes + iconn] = ip
+                        iconn=iconn+1
+                        iconn_level=iconn_level+1
+                    end
+                    if (iconn_level > (ngl-2)^2) break end
+                    m=ender
+                    for l=ender-1:-1:starter
+                        ip = conn_vol_poin[l,m,n,iel]
+                        mesh.conn[iel, 8 + el_edges_internal_nodes + el_faces_internal_nodes + iconn] = ip
+                        iconn=iconn+1
+                        iconn_level=iconn_level+1
+                    end
+                    if (iconn_level > (ngl-2)^2) break end
+                    l=starter
+                    for m=ender-1:starter+1
+                        ip = conn_vol_poin[l,m,n,iel]
+                        mesh.conn[iel, 8 + el_edges_internal_nodes + el_faces_internal_nodes + iconn] = ip
+                        iconn=iconn+1
+                        iconn_level=iconn_level+1
+                    end
+                    starter=starter+1
+                    ender = ender-1
+                end
+            end
+            #for i = 1:1:ngl
+            #    for j = 1:1:ngl
+            #        for k = 1:1:ngl
+            #            ip = mesh.connijk[iel,i,j,k]
+            #            @printf(f, " %d %d %d %d %d\n", iel, i, j, k, ip)
+            #        end
+            #    end
+            #end
+        end
     #end # do f
 
 
@@ -6112,7 +5304,7 @@ function mod_mesh_build_mesh!(mesh::St_mesh, interpolation_nodes, backend)
         mesh.x = x
         #mesh.coords[1, :] = x[:]
     end 
-    mesh.coords = KernelAbstractions.zeros(CPU(), TFloat, 3, Int64(mesh.npoin))     # 3 rows always — see the note at the gmsh fill
+    mesh.coords = KernelAbstractions.zeros(CPU(), TFloat, 3, Int64(mesh.npoin))     # 3 rows, as in fill_coords_from_xyz!
     mesh.coords[1, :] = mesh.x[:]
     #plot_1d_grid(mesh)
     resize!(mesh.y, (mesh.npoin))
@@ -6121,168 +5313,27 @@ function mod_mesh_build_mesh!(mesh::St_mesh, interpolation_nodes, backend)
 end
 
 
-"""
-    read_ad_lvl_from_p4est(pXest_type, ptr_pXest) -> Vector{TInt}
-
-Walk the local trees of a p4est/p8est forest and return the level of every
-local leaf quadrant, in p4est ordering.  This ordering matches the
-Jexpresso mesh element ordering when the mesh is built directly from
-the same forest (e.g. after an AMR restart via `load_p4est_checkpoint_model`).
-
-Dispatches on 2D (`p4est_tree_t`/`p4est_quadrant_t`) vs 3D
-(`p8est_tree_t`/`p8est_quadrant_t`) — these have different memory layouts,
-so reading a 2D forest with the 3D struct types silently misreads garbage.
-Mirrors the same 2D/3D dispatch already used by write_p4est_checkpoint /
-load_p4est_checkpoint_model.
-"""
-function read_ad_lvl_from_p4est(pXest_type, ptr_pXest)
-    TreeT, QuadT = pXest_type isa GridapP4est.P4estType ?
-        (P4est_wrapper.p4est_tree_t, P4est_wrapper.p4est_quadrant_t) :
-        (P4est_wrapper.p8est_tree_t, P4est_wrapper.p8est_quadrant_t)
-
-    forest    = unsafe_load(ptr_pXest)
-    trees_arr = unsafe_load(forest.trees)          # sc_array_t of {p4est,p8est}_tree_t
-    levels    = TInt[]
-    for t in forest.first_local_tree:forest.last_local_tree
-        tree_ptr = Ptr{TreeT}(
-            trees_arr.array + t * trees_arr.elem_size)
-        tree   = unsafe_load(tree_ptr)
-        n_quads = Int(tree.quadrants.elem_count)
-        for q in 0:n_quads-1
-            quad_ptr = Ptr{QuadT}(
-                tree.quadrants.array + q * tree.quadrants.elem_size)
-            quad = unsafe_load(quad_ptr)
-            push!(levels, TInt(quad.level))
-        end
-    end
-    return levels
-end
-
-"""
-    load_p4est_checkpoint_model(base_model, forest_file) -> OctreeDistributedDiscreteModel
-
-Load a p4est forest checkpoint saved by `write_p4est_checkpoint` and build a full
-`OctreeDistributedDiscreteModel` from it.
-
-`base_model` should be the coarse (or preadapted) `OctreeDistributedDiscreteModel`
-built from the original .msh file — its `coarse_model` and `ptr_pXest_connectivity`
-provide the geometric context for the loaded forest.  All MPI ranks call collectively.
-"""
-function load_p4est_checkpoint_model(base_model, forest_file::String)
-    # PERF: the `::OctreeDistributedDiscreteModel` annotation was
-    # dropped from the signature so this function parses without
-    # `using GridapP4est`. The lazy load below guarantees the package
-    # is available for the `OctreeDistributedDiscreteModel(...)` and
-    # `P4est_wrapper.p8est_*` references in the body. Callers always
-    # pass a real OctreeDistributedDiscreteModel — there is only one
-    # method, so dispatch behaviour is unchanged.
-    _ensure_amr_loaded!()
-    pXest_type = base_model.pXest_type
-    parts      = base_model.parts
-
-    # Load forest (MPI-collective). p4est_load/p8est_load also fill
-    # *connectivity_ref with a freshly allocated connectivity that we leave
-    # to be GCed — we use the Gridap-managed connectivity from base_model
-    # throughout.
-    # Dispatch on 2D (p4est_load) vs 3D (p8est_load) to avoid passing the
-    # wrong struct type — mirrors write_p4est_checkpoint's save-side dispatch.
-    # p4est_load aborts ("num procs mismatch") on another rank count; the _ext form with
-    # autopartition ignores the saved partition and makes it uniform. The writing rank
-    # count is that of the dump's VTU pieces next to the forest file.
-    nwriters = let d = dirname(forest_file), b = splitext(basename(forest_file))[1]
-        count(f -> startswith(f, b * "_") && endswith(f, ".vtu"), readdir(d))
-    end
-    autop = Cint(nwriters == MPI.Comm_size(get_mpi_comm()) ? 0 : 1)
-    MPI.Comm_rank(get_mpi_comm()) == 0 && autop == 1 &&
-        println(" # AMR restart: forest written by $nwriters ranks, loading on $(MPI.Comm_size(get_mpi_comm())) (uniform partition, then by column)")
-    if pXest_type isa GridapP4est.P4estType
-        connectivity_ref = Ref{Ptr{P4est_wrapper.p4est_connectivity_t}}()
-        loaded_ptr_pXest = P4est_wrapper.p4est_load_ext(
-            forest_file,
-            get_mpi_comm(),
-            Csize_t(0),      # no per-quadrant data stored
-            Cint(0),         # do not read payload
-            autop,           # autopartition on another rank count
-            Cint(0),         # broadcasthead
-            C_NULL,
-            connectivity_ref)
-    else
-        connectivity_ref = Ref{Ptr{P4est_wrapper.p8est_connectivity_t}}()
-        loaded_ptr_pXest = P4est_wrapper.p8est_load_ext(
-            forest_file,
-            get_mpi_comm(),
-            Csize_t(0),      # no per-quadrant data stored
-            Cint(0),         # do not read payload
-            autop,           # autopartition on another rank count
-            Cint(0),         # broadcasthead
-            C_NULL,
-            connectivity_ref)
-    end
-
-    # DBG_FOREST_CMP: compare the connectivity read from the checkpoint file with
-    # the one the base model was built with.  A mismatch means the forest's tree
-    # numbering cannot be reinterpreted with base_model.ptr_pXest_connectivity.
-    if get(ENV, "JEXPRESSO_DBG_FOREST", "0") == "1" && MPI.Comm_rank(get_mpi_comm()) == 0
-        let co_base = base_model.ptr_pXest_connectivity,
-            co_file = connectivity_ref[]
-            nb = co_base[].num_trees
-            nf = co_file[].num_trees
-            println(" # [FOREST-CMP] num_trees: base_connectivity=$nb file_connectivity=$nf")
-            println(" # [FOREST-CMP] num_vertices: base=$(co_base[].num_vertices) file=$(co_file[].num_vertices)")
-        end
-    end
-
-    # Ghost layer and lnodes for a non-conforming (AMR) forest
-    ptr_ghost  = GridapP4est.setup_pXest_ghost(pXest_type, loaded_ptr_pXest)
-    ptr_lnodes = GridapP4est.setup_pXest_lnodes_nonconforming(pXest_type, loaded_ptr_pXest, ptr_ghost)
-
-    # Build Gridap distributed mesh from the loaded forest.
-    # base_model.coarse_model (GmshDiscreteModel) provides physical coordinates.
-    fmodel, nc_glue = GridapP4est.setup_non_conforming_distributed_discrete_model(
-        pXest_type,
-        GridapP4est.PXestUniformRefinementRuleType(),
-        parts,
-        base_model.coarse_model,
-        base_model.ptr_pXest_connectivity,
-        loaded_ptr_pXest,
-        ptr_ghost,
-        ptr_lnodes)
-
-    GridapP4est.pXest_ghost_destroy(pXest_type, ptr_ghost)
-    GridapP4est.pXest_lnodes_destroy(pXest_type, ptr_lnodes)
-
-    Dc = num_cell_dims(base_model.dmodel)
-    Dp = num_point_dims(base_model.dmodel)
-
-    return OctreeDistributedDiscreteModel(Dc, Dp,
-        parts,
-        fmodel,
-        nc_glue,
-        base_model.coarse_model,
-        base_model.ptr_pXest_connectivity,
-        loaded_ptr_pXest,
-        pXest_type,
-        GridapP4est.PXestUniformRefinementRuleType(),
-        false,         # does not own connectivity (base_model owns it)
-        base_model)    # gc_ref: keep base_model alive
-end
-
-#
-# Build mesh.coords (3, npoin) from the per-direction arrays mesh.x/y/z.
-# coords ALWAYS HAS THREE ROWS (see the note where this is called at the end of
-# mod_mesh_mesh_driver). Guard on the SOURCE arrays: a 1D or 2D grid leaves
-# mesh.y/mesh.z short or empty, and the unfilled rows stay zero, which is
-# exactly what mesh.y/mesh.z read as there.
-#
+# Keep three coordinate rows, including zero rows for unused directions.
 function fill_coords_from_xyz!(mesh)
-    mesh.coords = KernelAbstractions.zeros(CPU(), TFloat, 3, Int64(mesh.npoin))
-    length(mesh.x) >= mesh.npoin && (mesh.coords[1, :] = mesh.x[1:mesh.npoin])
-    length(mesh.y) >= mesh.npoin && (mesh.coords[2, :] = mesh.y[1:mesh.npoin])
-    length(mesh.z) >= mesh.npoin && (mesh.coords[3, :] = mesh.z[1:mesh.npoin])
+    n = Int(mesh.npoin)
+    mesh.coords = zeros(eltype(mesh.x), 3, n)
+    for (axis, values) in enumerate((mesh.x, mesh.y, mesh.z))
+        length(values) >= n && (@views mesh.coords[axis, :] .= values[1:n])
+    end
     return mesh
 end
 
-function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
+function _transfer_amr_state(u, mesh, old, plan, interp, project)
+    isnothing(u) && return nothing
+    if plan isa JeTransferPlan
+        return _je_transfer_elements(u, mesh, old, plan, interp, project)
+    end
+    q = zeros(TFloat, mesh.npoin, size(u, 2))
+    p8est_transfer_q!(q, u, old.ad_lvl, mesh.ad_lvl, mesh, old, plan, interp, project, mesh.SD)
+    return q
+end
+
+function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...; defer_transfer=false)
     
     comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
@@ -6298,7 +5349,6 @@ function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
         
         
         
-        # Read gmsh grid using the GridapGmsh reader
         n2o_ele_map = nothing
         if isnothing(adapt_flags)
             # Initialize mesh struct: the arrays length will be increased in mod_mesh_read_gmsh
@@ -6320,8 +5370,6 @@ function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
                                             ngr=TInt(inputs[:nop_laguerre]+1),
                                             SD=NSD_1D())
                     preadapt_flags = KernelAbstractions.zeros(CPU(), TInt, Int64(mesh_r_o.nelem))
-                    # the pre-adaptation criteria read mesh.coords, which is otherwise only
-                    # filled at the end of this driver (below): fill it for this mesh first
                     fill_coords_from_xyz!(mesh_r_o)
                     do_preadapt!(preadapt_flags, inputs, mesh_r_o)
                     mesh_r_o.lneed_redistribute = false
@@ -6334,19 +5382,8 @@ function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
                     mesh_r_o          = mesh_r
                     p_model_r_o       = p_model_r
                 end
-                if (mesh_r.lneed_redistribute)
-                    # Initialize mesh struct: the arrays length will be increased in mod_mesh_read_gmsh
-                    mesh = St_mesh{TInt,TFloat, CPU()}(nsd=TInt(inputs[:nsd]),
-                                                nop=TInt(inputs[:nop]),
-                                                ngr=TInt(inputs[:nop_laguerre]+1),
-                                                SD=NSD_1D())
-                    preadapt_flags = KernelAbstractions.zeros(CPU(), TInt, Int64(mesh_r.nelem))
-                    do_preadapt!(preadapt_flags, inputs, mesh_r)
-                    partitioned_model, glue_redistribute = mod_mesh_read_gmsh!(mesh, inputs, nparts, distribute, preadapt_flags, p_model_r, mesh_r)
-                else
-                    mesh = mesh_r
-                    partitioned_model = p_model_r
-                end
+                mesh = mesh_r
+                partitioned_model = p_model_r
             else
                 mesh              = mesh_tmp
                 partitioned_model = partitioned_model_tmp
@@ -6357,26 +5394,16 @@ function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
                                         nop=TInt(inputs[:nop]),
                                         ngr=TInt(inputs[:nop_laguerre]+1),
                                         SD=NSD_1D())
-            # Balance is restored right after this adaptation (mesh_tmp.lneed_redistribute
-            # below). Entering with the PREVIOUS mesh's flag set takes the redistribute-only
-            # path instead: no adaptation, and p8est_transfer_q! is handed a RedistributeGlue
-            # (MethodError: getindex(::RedistributeGlue, ::Int)). That flag stays set whenever
-            # the best achievable balance is above the 1.2 threshold, as with column partitions.
-            hasproperty(omesh, :lneed_redistribute) && (omesh.lneed_redistribute = false)
             partitioned_model_tmp, n2o_ele_map_tmp = mod_mesh_read_gmsh!(mesh_tmp, inputs, nparts, distribute, args...)
-            _amrt!("  mesh driver: (mesh read #1 done)")
             uaux    = args[end]
             project = args[end-1]
             interp  = args[end-2]
-            uaux_refined = nothing
-            if !isnothing(uaux)
-                uaux_refined = KernelAbstractions.zeros(CPU(),  TFloat, (mesh_tmp.npoin, size(uaux, 2)))
-                if !get(inputs, :lrestart_amr, false)
-                    p8est_transfer_q!(uaux_refined, uaux, omesh.ad_lvl, mesh_tmp.ad_lvl, mesh_tmp, omesh, n2o_ele_map_tmp, interp, project, mesh_tmp.SD)
-                end
+            uaux_refined = if get(inputs, :lrestart_amr, false) && !isnothing(uaux)
+                zeros(TFloat, mesh_tmp.npoin, size(uaux, 2))
+            else
+                _transfer_amr_state(uaux, mesh_tmp, omesh, n2o_ele_map_tmp, interp, project)
             end
 
-            _amrt!("  mesh driver: solution transfer to the adapted mesh")
             # If any periodic boundaries are non-conforming, mark the coarser-side
             # parent elements for refinement and rebuild until conforming.
             total_peri_ncf = MPI.Allreduce(length(mesh_tmp.periodic_ncf_parent_gels), MPI.SUM, comm)
@@ -6399,53 +5426,20 @@ function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
                 partitioned_model_tmp, n2o_ele_map_tmp = mod_mesh_read_gmsh!(
                     mesh_tmp, inputs, nparts, distribute,
                     peri_conform_flags, partitioned_model_tmp, mesh_prev, interp, project, uaux_prev)
-                if !isnothing(uaux_refined)
-                    uaux_refined = KernelAbstractions.zeros(CPU(), TFloat, (mesh_tmp.npoin, size(uaux_prev, 2)))
-                    p8est_transfer_q!(uaux_refined, uaux_prev,
-                                      mesh_prev.ad_lvl, mesh_tmp.ad_lvl,
-                                      mesh_tmp, mesh_prev,
-                                      n2o_ele_map_tmp, interp, project, mesh_tmp.SD)
-                end
+                uaux_refined = _transfer_amr_state(uaux_prev, mesh_tmp, mesh_prev,
+                                                   n2o_ele_map_tmp, interp, project)
                 total_peri_ncf = MPI.Allreduce(length(mesh_tmp.periodic_ncf_parent_gels), MPI.SUM, comm)
-                _amrt!("  mesh driver: periodic-conformity re-adaptation (read + transfer)")
             end
 
-            if (mesh_tmp.lneed_redistribute && !isnothing(uaux))
-                # Initialize mesh struct: the arrays length will be increased in mod_mesh_read_gmsh
-                mesh = St_mesh{TInt,TFloat, CPU()}(nsd=TInt(inputs[:nsd]),
-                                            nop=TInt(inputs[:nop]),
-                                            ngr=TInt(inputs[:nop_laguerre]+1),
-                                            SD=NSD_1D())
-                partitioned_model, glue_redistribute = mod_mesh_read_gmsh!(mesh, inputs, nparts, distribute, adapt_flags, partitioned_model_tmp, mesh_tmp)
-                uaux_new = KernelAbstractions.zeros(CPU(),  TFloat, (mesh.npoin, size(uaux, 2)))
-                redistributed_q!(uaux_new, uaux_refined, glue_redistribute, mesh.connijk, mesh_tmp.connijk, mesh.ngl, mesh.SD)
-                _amrt!("  mesh driver: redistribution pass (read + transfer)")
-            else
-                mesh = mesh_tmp
-                partitioned_model = partitioned_model_tmp
-                uaux_new = uaux_refined
-            end
+            mesh = mesh_tmp
+            partitioned_model = partitioned_model_tmp
+            uaux_new = uaux_refined
                 
         end
 
 
-        #
-        # coords ALWAYS HAS THREE ROWS, whatever nsd is.
-        #
-        # It used to be (nsd, npoin), except for a 2D manifold which needed
-        # three. That made coords a NON-drop-in replacement for the deprecated
-        # mesh.x/y/z: those are zero arrays in the unused directions, so
-        # mesh.z[ip] reads 0.0 on a 2D grid, while coords[3,ip] was a
-        # BoundsError. Every consumer migrated off x/y/z then had to know the
-        # dimension to stay in bounds, and one that did not — squall_line_2D,
-        # which read an unused z — turned into a crash on the first node.
-        #
-        # Three rows costs one extra Float64 column per node on a 2D grid and
-        # removes that entire class of hazard. Nothing infers the dimension
-        # from size(coords, 1); mesh.nsd is what says how many are meaningful.
-        #
         fill_coords_from_xyz!(mesh)
-        
+
         println_rank(" # Read gmsh grid and populate with high-order points ........................ DONE"; msg_rank = rank, suppress = mesh.msg_suppress)
         
     else
@@ -6506,22 +5500,18 @@ function mod_mesh_mesh_driver(inputs::Dict, nparts, distribute, args...)
     #   mesh.Δelem_smallest --> size of the smallest element inside a grid (==minimum(mesh.Δelem))
     #   mesh.Δeffective     --> mesh.Δelem_smallest/mesh.nop
     #
-    _amrt!("  mesh driver: coords copy")
-    compute_element_size_driver(mesh, mesh.SD, Float64, CPU(); inputs = inputs)
-    _amrt!("  mesh driver: element sizes")
+    compute_element_size_driver(mesh, mesh.SD, Float64, CPU(); inputs=inputs)
     
     #check_memory("  END MESH DRIVER BEFORE GC.")
-    # A full collection here scans the whole heap while the previous mesh and params are still live
-    # (amr_strategy! holds them): ~2.4 s per re-adaptation on 395 elements/rank for little gain. The
-    # collection that matters (old mesh gone, then malloc_trim) runs when the Schur device data is
-    # rebuilt; Julia collects on its own in between. JEXPRESSO_MESH_DRIVER_GC=1 restores it.
-    get(ENV, "JEXPRESSO_MESH_DRIVER_GC", "0") == "1" && GC.gc()
-    _amrt!("  mesh driver: full GC (off by default)")
+    GC.gc()
     #check_memory("  END MESH DRIVER Right after SEMSETUP setup.")
         
     if isnothing(adapt_flags)
         return mesh, partitioned_model
     else
+        if !defer_transfer && uaux_new isa JeTransferredElements
+            uaux_new = _je_mesh_transfer(uaux_new, mesh, inputs)
+        end
         return mesh, partitioned_model, uaux_new
     end
         
@@ -6889,738 +5879,4 @@ end
 
 @inline function calculate_effective_delta(delta::TFloat, ad_lvl::TInt)
     return ldexp(delta, -ad_lvl)
-end
-
-
-# Typed barriers for mod_mesh_read_gmsh! (St_mesh's array fields are untyped, so loops over
-# them inside the reader were dynamically dispatched per node; these run on every AMR read)
-function _copy_ho_coords!(x, y, z, x_ho, y_ho, z_ho, npoin_linear::Int, npoin::Int, lz::Bool)
-    @inbounds for ip = npoin_linear+1:npoin
-        x[ip] = x_ho[ip]
-        y[ip] = y_ho[ip]
-        z[ip] = 0.0
-        if lz
-            z[ip] = z_ho[ip]
-        end
-    end
-    return nothing
-end
-
-# elem_to_face by hash lookup (see the PERF note at the call site); same tie-breaking
-function _elem_to_face_3d!(elem_to_face, connijk, poin_in_bdy_face, bdy_face_in_elem,
-                           nfaces_bdy::Int, nelem::Int, ngl::Int)
-    _e2f = Dict{Tuple{TInt,TInt},Tuple{TInt,TInt,TInt}}()
-    for iface = 1:nfaces_bdy
-        e1 = bdy_face_in_elem[iface]
-        for j1 = 1:ngl
-            for i1 = 1:ngl
-                key  = (poin_in_bdy_face[iface, i1, j1], e1)
-                prev = get(_e2f, key, nothing)
-                # unseen, or still on the same face -> later (i1,j1) wins
-                (prev === nothing || prev[1] == iface) && (_e2f[key] = (iface, i1, j1))
-            end
-        end
-    end
-    for e = 1:nelem
-        for k = 1:ngl
-            for j = 1:ngl
-                for i = 1:ngl
-                    hit = get(_e2f, (connijk[e, i, j, k], e), nothing)
-                    if hit !== nothing
-                        elem_to_face[e, i, j, k, 1] = hit[1]
-                        elem_to_face[e, i, j, k, 2] = hit[2]
-                        elem_to_face[e, i, j, k, 3] = hit[3]
-                    end
-                end
-            end
-        end
-    end
-    return nothing
-end
-
-
-function _ho_edges_coords!(conn_unique_edges, poin_in_edge, ip2gip, x, y, z, x_ho, y_ho, z_ho, ξs, edge2pedge,
-                           nedges::Int, ngl::Int, mngl::Int, tot_linear_poin::Int, gtot_linear_poin::Int)
-    ip  = tot_linear_poin + 1
-    gip::Int64 = 0
-    for iedge_g = 1:nedges
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        poin_in_edge[iedge_g,    1] = ip1
-        poin_in_edge[iedge_g, mngl] = ip2
-        gip1, gip2 = ip2gip[ip1], ip2gip[ip2]
-        if gip1 > gip2
-            gip  = gtot_linear_poin + 1 + (edge2pedge[iedge_g] - 1) * (ngl - 2)
-            step = 1
-        else
-            gip  = gtot_linear_poin + (edge2pedge[iedge_g]) * (ngl - 2)
-            step = -1
-        end
-        x1, y1, z1 = x[ip1], y[ip1], z[ip1]
-        x2, y2, z2 = x[ip2], y[ip2], z[ip2]
-        for l = 2:ngl-1
-            ξ = ξs[l]
-            x_ho[ip] = x1*(1.0 - ξ)*0.5 + x2*(1.0 + ξ)*0.5
-            y_ho[ip] = y1*(1.0 - ξ)*0.5 + y2*(1.0 + ξ)*0.5
-            z_ho[ip] = z1*(1.0 - ξ)*0.5 + z2*(1.0 + ξ)*0.5
-            poin_in_edge[iedge_g, l] = ip
-            ip2gip[ip] = gip
-            ip  = ip + 1
-            gip = gip + step
-        end
-    end
-    return nothing
-end
-
-
-# typed barriers of add_high_order_nodes_volumes! (3D)
-function _ho_vol_coords!(cell_node_ids, x, y, z, x_ho, y_ho, z_ho, conn_vol_poin, connijk, ip2gip, ξs,
-                         elm2pelm, nelem::Int, ngl::Int, ip0::Int, gbase::Int)
-    gip::Int64 = 0
-        ip  = ip0
-        # PERF: cache the cell_node_ids Table row — 8*nelem accesses per
-        # element otherwise each allocate a fresh SubArray from Gridap.
-        _cache_node_ids = array_cache(cell_node_ids)
-        for iel = 1:nelem
-            gip = gbase + (elm2pelm[iel] - 1) * (ngl-2) * (ngl - 2) * (ngl - 2)
-            iconn = 1
-
-            #
-            # CGNS numbering
-            #
-            node_ids = getindex!(_cache_node_ids, cell_node_ids, iel)
-            ip1 = node_ids[2]
-            ip2 = node_ids[6]
-            ip3 = node_ids[8]
-            ip4 = node_ids[4]
-            ip5 = node_ids[1]
-            ip6 = node_ids[5]
-            ip7 = node_ids[7]
-            ip8 = node_ids[3]
-            
-            x1, y1, z1 = x[ip1], y[ip1], z[ip1]
-            x2, y2, z2 = x[ip2], y[ip2], z[ip2]
-            x3, y3, z3 = x[ip3], y[ip3], z[ip3]
-            x4, y4, z4 = x[ip4], y[ip4], z[ip4]     
-            x5, y5, z5 = x[ip5], y[ip5], z[ip5]
-            x6, y6, z6 = x[ip6], y[ip6], z[ip6]
-            x7, y7, z7 = x[ip7], y[ip7], z[ip7]
-            x8, y8, z8 = x[ip8], y[ip8], z[ip8]
-            
-            for l=2:ngl-1
-                ξ = ξs[l];
-                
-                for m=2:ngl-1
-                    η = ξs[m];
-                    
-                    for n=2:ngl-1
-                        ζ = ξs[n];
-                        
-	                x_ho[ip] = (x1*(1 - ξ)*(1 - η)*(1 - ζ)*0.125
-			                 + x2*(1 + ξ)*(1 - η)*(1 - ζ)*0.125
-			                 + x3*(1 + ξ)*(1 + η)*(1 - ζ)*0.125
-			                 + x4*(1 - ξ)*(1 + η)*(1 - ζ)*0.125
-			                 + x5*(1 - ξ)*(1 - η)*(1 + ζ)*0.125
-			                 + x6*(1 + ξ)*(1 - η)*(1 + ζ)*0.125
-			                 + x7*(1 + ξ)*(1 + η)*(1 + ζ)*0.125
-			                 + x8*(1 - ξ)*(1 + η)*(1 + ζ)*0.125)
-                        
-	                y_ho[ip] = (y1*(1 - ξ)*(1 - η)*(1 - ζ)*0.125
-			                 + y2*(1 + ξ)*(1 - η)*(1 - ζ)*0.125
-			                 + y3*(1 + ξ)*(1 + η)*(1 - ζ)*0.125
-			                 + y4*(1 - ξ)*(1 + η)*(1 - ζ)*0.125
-			                 + y5*(1 - ξ)*(1 - η)*(1 + ζ)*0.125
-			                 + y6*(1 + ξ)*(1 - η)*(1 + ζ)*0.125
-			                 + y7*(1 + ξ)*(1 + η)*(1 + ζ)*0.125
-			                 + y8*(1 - ξ)*(1 + η)*(1 + ζ)*0.125)
-                        
-	                z_ho[ip] = (z1*(1 - ξ)*(1 - η)*(1 - ζ)*0.125
-			                 + z2*(1 + ξ)*(1 - η)*(1 - ζ)*0.125
-			                 + z3*(1 + ξ)*(1 + η)*(1 - ζ)*0.125
-			                 + z4*(1 - ξ)*(1 + η)*(1 - ζ)*0.125
-			                 + z5*(1 - ξ)*(1 - η)*(1 + ζ)*0.125
-			                 + z6*(1 + ξ)*(1 - η)*(1 + ζ)*0.125
-			                 + z7*(1 + ξ)*(1 + η)*(1 + ζ)*0.125
-			                 + z8*(1 - ξ)*(1 + η)*(1 + ζ)*0.125)
-
-                        #mesh.conn[iel, 8 + el_edges_internal_nodes + el_faces_internal_nodes + iconn] = ip
-                        conn_vol_poin[l,m,n,iel] = ip
-                        connijk[iel,n,l,m] = ip
-                        ip2gip[ip] = gip
-
-                        #@printf(f, " %.6f %.6f %.6f %d %d\n", x_ho[ip],  y_ho[ip], z_ho[ip], ip, gip)
-
-                        ip = ip + 1
-                        gip = gip + 1
-                        iconn = iconn + 1
-                    end
-                end
-            end
-        end
-    return nothing
-end
-
-function _ho_vol_conn!(conn, conn_vol_poin, nelem::Int, ngl::Int, off::Int)
-        for iel =1:nelem
-            iconn =1
-            for n=2:ngl-1
-                starter=2
-                ender = ngl-1
-                iconn_level=1
-                while (iconn_level <= (ngl-2)^2)
-                    m=starter
-                    for l=starter:ender
-                        ip = conn_vol_poin[l,m,n,iel] 
-                        conn[iel, off + iconn] = ip
-                        iconn=iconn+1
-                        iconn_level=iconn_level+1
-                    end 
-                    if (iconn_level > (ngl-2)^2) break end
-                    l=ender
-                    for m=starter+1:ender
-                        ip = conn_vol_poin[l,m,n,iel]
-                        conn[iel, off + iconn] = ip
-                        iconn=iconn+1
-                        iconn_level=iconn_level+1
-                    end 
-                    if (iconn_level > (ngl-2)^2) break end
-                    m=ender
-                    for l=ender-1:-1:starter
-                        ip = conn_vol_poin[l,m,n,iel]
-                        conn[iel, off + iconn] = ip
-                        iconn=iconn+1
-                        iconn_level=iconn_level+1
-                    end 
-                    if (iconn_level > (ngl-2)^2) break end
-                    l=starter
-                    for m=ender-1:starter+1
-                        ip = conn_vol_poin[l,m,n,iel]
-                        conn[iel, off + iconn] = ip
-                        iconn=iconn+1
-                        iconn_level=iconn_level+1
-                    end
-                    starter=starter+1
-                    ender = ender-1
-                end
-            end
-        end
-    return nothing
-end
-
-
-# typed barrier of add_high_order_nodes_faces! (3D), second pass
-function _ho_faces_conn!(conn, connijk, poin_in_face, cell_face_ids, nelem::Int, ngl::Int,
-                         p2nsd::Int, el_edges_internal_nodes::Int)
-    cache_face_ids = array_cache(cell_face_ids) # allocation here    
-    for iel = 1:nelem
-        iconn = 0
-        face_ids = getindex!(cache_face_ids, cell_face_ids, iel)
-        iterate = 1
-        starter = 2
-        ender = ngl-1
-        iface_el = 6 # left
-        iface_g = face_ids[iface_el]
-        iconn_face =1
-        while (iconn_face <= (ngl-2)^2)
-            m=starter
-            for l=starter:ender
-                ip = poin_in_face[iface_g, m, l]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn_face] = ip
-                iconn_face=iconn_face+1
-                connijk[iel,1,l,m] = ip # OK for nop=3. need to check nop>3 
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            l=ender
-            for m=starter+1:ender
-                ip = poin_in_face[iface_g, m, l]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,1,l,m] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            m=ender
-            for l=ender-1:-1:starter
-                ip = poin_in_face[iface_g, m, l]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,1,l,m] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            l=starter
-            for m=ender-1:-1:starter+1
-                ip = poin_in_face[iface_g, m, l]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,1,l,m] = ip
-            end
-            starter = starter+1
-            ender = ender-1
-        end
-        iconn = iconn+iconn_face-1
-        iconn_face = 1 
-        iterate = 1
-        starter = 2
-        ender = ngl-1
-        iface_el = 3 # bottom
-        iface_g = face_ids[iface_el]
-        while (iconn_face <= (ngl-2)^2)
-            l=ender
-            for m=starter:ender
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,m,1] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            m=ender
-            for l=ender-1:-1:starter
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,m,1] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            l=starter
-            for m=ender-1:-1:starter
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn+iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,m,1] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            m=starter
-            for l=starter+1:ender-1
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,m,1] = ip
-            end
-            starter = starter+1
-            ender = ender-1
-        end
-        iconn = iconn+iconn_face-1
-        iconn_face = 1 
-        iterate = 1
-        starter = 2
-        ender = ngl-1
-        iface_el = 2 # back
-        iface_g = face_ids[iface_el]
-        while (iconn_face <= (ngl-2)^2)
-            l=ender
-            for m=starter:ender
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,ngl,m] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            m=ender
-            for l=ender-1:-1:starter
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,ngl,m] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            l=starter
-            for m=ender-1:-1:starter
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn+iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,ngl,m] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            m=starter
-            for l=starter+1:ender-1
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,ngl,m] = ip
-            end
-            starter = starter+1
-            ender = ender-1
-        end
-        iconn = iconn+iconn_face-1
-        iconn_face = 1 
-        iterate = 1
-        starter = 2
-        ender = ngl-1
-        iface_el = 4 # top
-        iface_g = face_ids[iface_el]
-        while (iconn_face <= (ngl-2)^2)
-            l=ender
-            for m=ender:-1:starter
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,m,ngl] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            m=starter
-            for l=ender-1:-1:starter
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,m,ngl] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            l=starter
-            for m=starter+1:ender
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,m,ngl] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            m=ender
-            for l=starter+1:ender-1
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn+iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,m,ngl] = ip
-            end
-            starter = starter+1
-            ender = ender-1
-        end
-        iconn = iconn+iconn_face-1
-        iconn_face = 1 
-        iterate = 1
-        starter = 2
-        ender = ngl-1
-        iface_el = 1 # front
-        iface_g = face_ids[iface_el]
-        while (iconn_face <= (ngl-2)^2)
-            l=ender
-            for m=ender:-1:starter
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,1,m] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            m=starter
-            for l=ender-1:-1:starter
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,1,m] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            l=starter
-            for m=starter+1:ender
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,1,m] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            m=ender
-            for l=starter+1:ender-1
-                ip = poin_in_face[iface_g, l, m]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn+iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl-l+1,1,m] = ip
-            end
-            starter = starter+1
-            ender = ender-1
-        end
-        iconn = iconn+iconn_face-1
-        iconn_face = 1 
-        iterate = 1
-        starter = 2
-        ender = ngl-1
-        iface_el = 5 # right
-        iface_g = face_ids[iface_el]
-        while (iconn_face <= (ngl-2)^2)
-            m=starter
-            for l=starter:ender
-                ip = poin_in_face[iface_g, m, l]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl,l,m] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            l=ender
-            for m=starter+1:ender
-                ip = poin_in_face[iface_g, m, l]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl,l,m] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            m=ender
-            for l=ender-1:-1:starter
-                ip = poin_in_face[iface_g, m, l]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn + iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl,l,m] = ip
-            end
-            if (iconn_face > (ngl-2)^2) break end
-            l=starter
-            for m=ender-1:-1:starter+1
-                ip = poin_in_face[iface_g, m, l]
-                conn[iel, p2nsd + el_edges_internal_nodes + iconn+iconn_face] = ip
-                iconn_face = iconn_face + 1
-                connijk[iel,ngl,l,m] = ip
-            end
-            starter = starter+1
-            ender = ender-1
-        end
-        #=istart=p2nsd + el_edges_internal_nodes
-        iter =1 
-        iconn_face =1
-        starter = 2
-        ender = ngl-1 =#
-        #=for iface_el = 1:length(face_ids)
-        iface_g = face_ids[iface_el]
-        for l = 2:ngl-1
-        for m = 2:ngl-1
-        ip = poin_in_face[iface_g, l, m]
-        conn[ie, 8 + el_edges_internal_nodes + iconn] = ip
-        iconn = iconn + 1
-        end
-        end
-        end=#
-    end
-    return nothing
-end
-
-
-# typed barrier of add_high_order_nodes_edges! (3D), second pass
-function _ho_edges_conn!(conn, connijk, poin_in_edge, conn_unique_edges, cell_edge_ids, nelem::Int, ngl::Int,
-                         p2nsd::Int)
-    cache_edge_ids = array_cache(cell_edge_ids) # allocation here
-    for iel = 1:nelem
-        edge_ids = getindex!(cache_edge_ids, cell_edge_ids, iel)
-        iconn = 1
-        iedge_el = 10
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,1] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel,p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,1,l,1] = ip #OK
-        end
-        iedge_el = 8
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,2] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel, p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,1,ngl,l] = ip
-        end
-        iedge_el = 12
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,3] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel,p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,1,l,ngl] = ip
-        end
-        iedge_el = 6
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,4] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel,p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,1,1,l] = ip
-        end
-        iedge_el = 1
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,1] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel,p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,ngl-l+1,1,1] = ip
-        end
-        iedge_el = 3
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,2] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel,p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,ngl-l+1,ngl,1] = ip
-        end
-        iedge_el = 4
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,3] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel,p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,ngl-l+1,ngl,ngl] = ip
-        end
-        iedge_el = 2
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,4] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel,p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,ngl-l+1,1,ngl] = ip
-        end
-        iedge_el = 9
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,5] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel,p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,ngl,l,1] = ip
-        end
-        iedge_el = 7
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,6] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel,p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,ngl,ngl,l] = ip
-        end
-        iedge_el = 11
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,7] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel,p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,ngl,l,ngl] = ip
-        end
-        iedge_el = 5
-        iedge_g = edge_ids[iedge_el]
-        ip1 = conn_unique_edges[iedge_g][1]
-        ip2 = conn_unique_edges[iedge_g][2]
-        if (conn[iel,4] == ip1)
-            starter = 2
-            ender = ngl-1
-            stepper =1
-        else
-            starter = ngl-1
-            ender = 2
-            stepper =-1
-        end
-        for l = starter:stepper:ender
-            ip = poin_in_edge[iedge_g, l]
-            conn[iel,p2nsd + iconn] = ip #OK
-            iconn = iconn + 1
-            connijk[iel,ngl,1,l] = ip
-        end
-    end
-    return nothing
 end

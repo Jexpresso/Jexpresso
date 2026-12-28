@@ -173,7 +173,7 @@ mod_inputs_print_welcome(rank)
 # A 2048-rank job was killed (SIGKILL, exit 9) with the log ending exactly at
 # the banner above and no mesh-setup checkpoint reached at all. That rules the
 # mesh out, but leaves the actual footprint unmeasured: by this line every rank
-# has already loaded Julia plus the whole Gridap/p4est/SciML stack, and that
+# has already loaded Julia plus the whole JeGeom/p4est/SciML stack, and that
 # baseline is multiplied by RANKS PER NODE before any simulation data exists.
 # At 128 ranks on a node it is the dominant consumer, and it is invisible in
 # sacct's MaxRSS because that samples every ~30 s and these jobs die in four
@@ -235,6 +235,7 @@ if parsed_CI_mode == "true" &&
     # (test/runtests.jl --vtk) sets JEXPRESSO_CI_OUTFORMAT=vtk to exercise the
     # writer production runs actually use, with every other CI convention —
     # output next to the case, no timestamp, one write at :tend — unchanged.
+    inputs[:_ci_node_coords] = nparts == 1 && get(inputs, :lamr, false)
     ci_outformat = lowercase(strip(get(ENV, "JEXPRESSO_CI_OUTFORMAT", "hdf5")))
 
     for (ci_key, ci_value) in (:outformat         => ci_outformat,
@@ -365,7 +366,7 @@ ENERGY_EQUATION_THETA[] = (inputs[:energy_equation] == "theta")
 #
 # All inputs mutations above this point operate on the Dict, so they are
 # safe; the conversion happens here, just before the coupling handshake
-# and the with_mpi block.
+# and the driver.
 #
 # val_lsaturation is a Val-wrapped boolean made available so RHS kernels
 # can dispatch on it without paying a runtime branch + dictionary lookup
@@ -381,11 +382,7 @@ inputs = inputs isa NamedTuple ?
     inputs
 
 #--------------------------------------------------------
-# Coupling handshake (must happen OUTSIDE the with_mpi block so the
-# coupling MPI calls execute before with_mpi's closure JIT begins; see
-# couplingStructs.jl for the rationale). When JEXPRESSO_COUPLED is unset
-# this branch is skipped entirely and the standalone code path is
-# byte-for-byte the historical one.
+# Complete the coupling handshake before starting the solver.
 #--------------------------------------------------------
 if JEXPRESSO_COUPLING_ENABLED
     _is_coupled = je_perform_coupling_handshake(_world, nparts)
@@ -399,49 +396,35 @@ end
 #--------------------------------------------------------
 # use Metal (for apple) or CUDA (non apple) if we are on GPU
 #--------------------------------------------------------
-# UX: this is the boundary where PartitionedArrays' with_mpi block
-# JIT-compiles its closure on first call (cold mpirun). Tens of
-# seconds is expected here on cold start; subsequent runs in the
-# SAME Julia session are instant. Pre-baking this JIT into the
-# package precompile cache is what PrecompileTools.@compile_workload
-# would do — see the note at the end of this file's output.
 if rank == 0
-    print(" # Entering with_mpi block (PartitionedArrays JIT on first call) ......... ")
+    print(" # Entering driver() ......... ")
     flush(stdout)
 end
 _t_withmpi = time_ns()
+distribute = je_partition(_local_comm)
 if JEXPRESSO_COUPLING_ENABLED
-    with_mpi(; comm = _local_comm) do distribute
-        if rank == 0
-            @printf("DONE (%.2f s) → calling driver()\n", (time_ns() - _t_withmpi) / 1e9)
-            flush(stdout)
-        end
-        driver(nparts,
-               distribute,
-               inputs,
-               OUTPUT_DIR,
-               TFloat;
-               world      = _world,
-               is_coupled = _is_coupled)
-
-        # In coupled (MPMD) mode Fortran waits on a final
-        # MPI_Barrier(MPI_COMM_WORLD) for clean shutdown. The matching
-        # Julia barrier must be issued from inside the with_mpi block
-        # while `_world` is still in scope.
-        if _is_coupled
-            MPI.Barrier(_world)
-        end
+    if rank == 0
+        @printf("DONE (%.2f s) → calling driver()\n", (time_ns() - _t_withmpi) / 1e9)
+        flush(stdout)
+    end
+    driver(nparts,
+           distribute,
+           inputs,
+           OUTPUT_DIR,
+           TFloat;
+           world      = _world,
+           is_coupled = _is_coupled)
+    if _is_coupled
+        MPI.Barrier(_world)
     end
 else
-    with_mpi() do distribute
-        if rank == 0
-            @printf("DONE (%.2f s) → calling driver()\n", (time_ns() - _t_withmpi) / 1e9)
-            flush(stdout)
-        end
-        driver(nparts,
-               distribute,
-               inputs,
-               OUTPUT_DIR,
-               TFloat)
+    if rank == 0
+        @printf("DONE (%.2f s) → calling driver()\n", (time_ns() - _t_withmpi) / 1e9)
+        flush(stdout)
     end
+    driver(nparts,
+           distribute,
+           inputs,
+           OUTPUT_DIR,
+           TFloat)
 end

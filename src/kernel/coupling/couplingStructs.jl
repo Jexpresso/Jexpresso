@@ -277,7 +277,11 @@ const _CACHE_FINGERPRINT_KEYS = (
 # v8: the 2D terrain warp (warp_mesh!, :lwarp) now moves mesh.coords; before, it
 # moved only mesh.y, so the cached metrics of every 2D warped case are those of
 # the flat mesh.
-const _CACHE_SCHEMA_VERSION = 8
+# v9: Laguerre layer global ids taken from the base nodes' global ids
+# (laguerre_layer.jl), not from the edge's position along the face (which
+# collided for edges of different lengths); cached Laguerre matrices are
+# assembled on the old ids.
+const _CACHE_SCHEMA_VERSION = 9
 
 # Signature of the field sets of the structs that get serialized into the
 # caches (St_mesh in the mesh cache, St_metrics in the SEM cache).

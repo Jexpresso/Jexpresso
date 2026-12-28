@@ -2463,9 +2463,15 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         if (n_semi_infg > 0) 
             mesh.lLaguerre = true
         end
+        # Global ids of the layer nodes from their base nodes' global ids
+        # (laguerre_layer.jl). Collective: on every rank, also on those
+        # without Laguerre edges.
+        if mesh.lLaguerre
+            lag_allb = laguerre_base_gids(mesh.ip2gip, laguerre_bases_2D(mesh), comm)
+        end
         # build mesh data structs for Laguerre semi-infinite elements
         if (mesh.lLaguerre && n_semi_inf > 0)
-            mesh.gip2ip = KernelAbstractions.zeros(backend, TInt, mesh.gnpoin + n_semi_infg*(mesh.ngl-1)*(mesh.ngr-1)+mesh.ngr-1)
+            mesh.gip2ip = KernelAbstractions.zeros(backend, TInt, mesh.gnpoin + length(lag_allb)*(mesh.ngr-1))
             ip2gip_new = KernelAbstractions.zeros(backend, TInt, mesh.npoin + n_semi_inf*(mesh.ngl-1)*(mesh.ngr-1)+mesh.ngr-1)
             ip2gip_new[1:mesh.npoin] .= mesh.ip2gip[:]
             gr = basis_structs_ξ_ω!(LGR(), mesh.ngr-1,inputs[:laguerre_beta],backend) 
@@ -2486,14 +2492,11 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
                     #find tangent and normal vectors to the boundary
                     ip = mesh.poin_in_bdy_edge[iedge,1]
                     ip1 = mesh.poin_in_bdy_edge[iedge,2]
-                    ipend = mesh.poin_in_bdy_edge[iedge,mesh.ngl]
                     #tangent vector 
                     x = mesh.x[ip]
                     x1 = mesh.x[ip1]
                     y = mesh.y[ip]
                     y1 = mesh.y[ip1]
-                    xend = mesh.x[ipend]
-                    yend = mesh.y[ipend]
                     tan = [x-x1, y-y1]
                     # deduce normal vector components
                     if (tan[2] > 1e-7)
@@ -2538,22 +2541,15 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
                     
                     bdy_normals[e_iter,:] .= nor
                     bdy_tangents[e_iter,:] .= tan
-                    # Number shared Laguerre columns in increasing coordinate order.
-                    if (dot(tan,[1,0]) == 0)
-                        ord = Int64(round((max(y,yend)-mesh.ymin)/abs(y-yend)))
-                        ascending = y < yend
-                    else
-                        ord = Int64(round((max(x,xend)-mesh.xmin)/abs(x-xend)))
-                        ascending = x < xend
-                    end
-                    
                     for i=1:mesh.ngl
                         ip = mesh.poin_in_bdy_edge[iedge,i]
                         mesh.connijk_lag[e_iter,i,1] = ip
-                        ia = ascending ? i : mesh.ngl + 1 - i
                         for j=2:mesh.ngr
-                            gip = Int64(mesh.gnpoin + (ord-1)*(mesh.ngl-1)*(mesh.ngr-1) + (mesh.ngr-1)*(ia-1) + j-1)
-			    #@info ord, gip, mesh.gnpoin, x, xend, mesh.xmax, mesh.xmin
+                            # Depends on the base node's global id only: the
+                            # old id, from the edge's position along an
+                            # axis-aligned face (xmin/ymin and the edge length),
+                            # assumed one straight face of equal edges.
+                            gip = laguerre_layer_gid(mesh.gnpoin, lag_allb, mesh.ip2gip[ip], j, mesh.ngr)
                             if (inputs[:xscale]==1.0)
                                 x_temp = mesh.x[ip] + nor[1]*gr.ξ[j]*factorx
                             else
@@ -2611,7 +2607,7 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
             #@info mesh.npoin, iter - 1, mesh.ngr, n_semi_inf, e_iter - 1
             mesh.npoin_original = mesh.npoin
             mesh.npoin = iter -1
-            mesh.gnpoin += n_semi_infg*(mesh.ngl-1)*(mesh.ngr-1)
+            mesh.gnpoin += length(lag_allb)*(mesh.ngr-1)
             mesh.x = x_new
             mesh.y = y_new
             mesh.ip2gip = ip2gip_new

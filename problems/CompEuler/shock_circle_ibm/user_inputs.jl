@@ -62,8 +62,7 @@ function user_inputs()
         :ibm_geometry         => (:circle, 1.0, 0.0, 0.2),   # (xc, yc, R)
         :ibm_eta              => 0.0,             # penalization time [s]; 0 = projection
         :ibm_eps              => 0.0,             # mask smoothing width [m]; 0 = sharp
-        :ibm_solid_depth      => 0.01,            # thin slip band (< 0: two node spacings)
-        :ibm_no_diffusion_in_body => :inside,     # no DynSGS diffusion in elements fully in the body
+        :ibm_solid_depth      => -1.0,            # < 0: two node spacings
         #---------------------------------------------------------------------------
         # Mesh: Cartesian, 60 x 40 elements, refined once at start-up
         #---------------------------------------------------------------------------

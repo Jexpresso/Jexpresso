@@ -9,7 +9,6 @@ function user_inputs()
         :lsource              => true, 
         :llinsolve            => true,
         :ldss_laplace         => true,       
-        :lsparese             => false, # NOTICE, LAguerre not modified yet for sparse storage
         :ldss_differentiation => false,
         :rconst               => (10.0),
         #:lelementLearning     => true,
@@ -19,7 +18,7 @@ function user_inputs()
         :interpolation_nodes =>"lgl",
         :nop                 => 10,      # Polynomial order
         :nop_laguerre        => 14,
-        :xfac_laguerre       => 0.25,
+        :xfac_laguerre       => 1.0,   # layer to x ≈ 51: u ~ e^{-x/2} has decayed
         :yfac_laguerre       => 0.0,
         #---------------------------------------------------------------------------
         # Physical parameters/constants:
@@ -36,7 +35,7 @@ function user_inputs()
         # grid modification parameters
         #---------------------------------------------------------------------------
         :xscale              => 5.0,
-        :yscale              => 3.14,
+        :yscale              => Float64(π),   # y in [-π/2, π/2]
         :xdisp               => 1.0,
         :ydisp               => 0.0,
         #---------------------------------------------------------------------------

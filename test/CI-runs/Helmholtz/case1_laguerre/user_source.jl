@@ -11,7 +11,8 @@ function user_source!(S,
     PhysConst = PhysicalConst{Float64}()
         
     #
-    # S(q(x)) = -ρg
+    # -∇²u + α u = S with u = sin(x/2) exp(-x/2) cos(y);
+    # α must equal :rconst in user_inputs.jl.
     #
     L = 2
     alpha = 10

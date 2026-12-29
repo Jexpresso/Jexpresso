@@ -969,7 +969,13 @@ function _je_assemble_transfer(cells::JeTransferredElements, mesh, weights; cont
     end
     continuous && _je_sync_transfer_gips!(sums, mesh)
     q = Matrix{TFloat}(undef, mesh.npoin, nf)
-    for ip in axes(q, 1)
+    # Laguerre layer nodes (past npoin_original) belong to no finite element:
+    # zero here, filled by laguerre_transfer_layer_2D! (sem_setup.jl). Test
+    # meshes (NamedTuples) may have no lLaguerre field.
+    lag = hasproperty(mesh, :lLaguerre) && mesh.lLaguerre
+    nfin = lag ? Int(mesh.npoin_original) : Int(mesh.npoin)
+    q[nfin+1:end, :] .= 0
+    for ip in 1:nfin
         w = sums[ip, end]
         isfinite(w) && w > 0 || error("Invalid AMR nodal mass $w at point $ip")
         for f in 1:nf

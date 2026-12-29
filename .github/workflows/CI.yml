@@ -46,6 +46,8 @@ jobs:
       # test/ci_cases.jl must have its six user_*.jl files in test/CI-runs/.
       - name: Check test/ci_cases.jl against the repository
         run: julia test/ci_cases.jl validate
+      - name: Check the input schema against the sources and decks
+        run: julia test/test_input_schema.jl
       # Same idea: the POD kernel, the rasterizer and the closed-form reference
       # benchmark are all checked by files written free of Jexpresso types, so
       # they need no package instantiation either. Seconds, not minutes.

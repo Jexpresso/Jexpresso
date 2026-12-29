@@ -386,6 +386,9 @@ include(joinpath( "kernel", "mpi", "mpi_communications.jl"))
 include(joinpath( "io", "mod_inputs.jl"))
 
 include(joinpath( "io", "les_statistics.jl"))
+
+include(joinpath( "io", "input_schema.jl"))
+
 include(joinpath( "io", "les_projection.jl"))
 
 include(joinpath( "io", "mod_print_io.jl"))

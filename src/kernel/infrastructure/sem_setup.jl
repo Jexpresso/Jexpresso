@@ -606,6 +606,11 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
         if uaux_new isa JeTransferredElements
             uaux_new = _je_sem_transfer(uaux_new, mesh, matrix.Me, AD)
         end
+        # The transfer above covers the finite elements only: the Laguerre
+        # layer rows are interpolated from the old layer (laguerre_layer.jl).
+        if mesh.lLaguerre && mesh.nsd == 2
+            laguerre_transfer_layer_2D!(uaux_new, mesh, omesh, args[6], inputs, comm)
+        end
         return (; QT, CL, AD, SOL_VARS_TYPE, volume_flux, mesh, metrics, basis, ξ, ω, matrix, fx, fy, fy_lag, fz, phys_grid, atmos_data,
                 connijk_original, poin_in_bdy_face_original, x_original, y_original, z_original, interp, project, nparts, distribute), partitioned_model, uaux_new
     end

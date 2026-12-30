@@ -2891,6 +2891,11 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     _rebuild_gip2ip!(mesh, backend, TInt, comm)
     if ladaptive == true
         je_build_ncf!(mesh, model, backend, comm, rank, Int(ngl), pelm2elm)
+        # Under DG a 2:1 face is coupled by a flux, which needs the mortar
+        # rows. They are built from the glue that je_build_ncf! has just filled.
+        if inputs[:AD] == DiscGal() && mesh.nsd == 2
+            build_dg_mortars_2D!(mesh)
+        end
     end
 
     # --- Load Balance Indicator ---
@@ -4924,6 +4929,116 @@ function build_dg_faces_2D!(mesh::St_mesh)
     println(" # build_dg_faces_2D!: ", n_bdy, " physical boundary faces (",
             n_per_facets, " periodic facets already paired above, ",
             n_untagged, " untagged => free/transmissive)")
+end
+
+#
+# DG (DiscGal) 2:1 mortar rows, 2D.
+#
+# Where a refined element meets an unrefined one, the coarse side faces two
+# fine sides. surface_rhs_el!(::NSD_2D) couples such a face through the lists
+# dg_ncf_* (one row for each fine side) and dg_ncfp_* (one row for each
+# coarse side). This function fills them from the forest's non-conforming
+# glue (non_conforming_facets, IPc_list, IPp_list). je_build_ncf! builds that
+# glue after build_dg_faces_2D! has run, so the rows cannot be built there.
+# Slice ids are those of build_dg_faces_2D!. Each slice is found by matching
+# the glue's trace point ids against connijk, so the rows do not depend on
+# the glue's facet numbering.
+#
+function build_dg_mortars_2D!(mesh::St_mesh)
+    ngl = mesh.ngl
+    TF  = eltype(mesh.dg_ncf_nx)
+
+    empty!(mesh.dg_ncf_c);   empty!(mesh.dg_ncf_p);   empty!(mesh.dg_ncf_half)
+    empty!(mesh.dg_ncf_lfc); empty!(mesh.dg_ncf_lfp)
+    empty!(mesh.dg_ncf_nx);  empty!(mesh.dg_ncf_ny)
+    empty!(mesh.dg_ncf_Jfc); empty!(mesh.dg_ncf_Jfp)
+    empty!(mesh.dg_ncfp_p);  empty!(mesh.dg_ncfp_lfp)
+    empty!(mesh.dg_ncfp_h1); empty!(mesh.dg_ncfp_h2)
+
+    slice_ip(e, lfid, k) = lfid == 1 ? mesh.connijk[e, 1,   k] :
+                           lfid == 2 ? mesh.connijk[e, ngl, k] :
+                           lfid == 3 ? mesh.connijk[e, k,   1] :
+                                       mesh.connijk[e, k, ngl]
+
+    function cent(e)
+        cx = zero(TF); cy = zero(TF)
+        for (a, b) in ((1, 1), (1, ngl), (ngl, ngl), (ngl, 1))
+            ip = mesh.connijk[e, a, b]
+            cx += mesh.x[ip] / 4; cy += mesh.y[ip] / 4
+        end
+        return (cx, cy)
+    end
+
+    # Which slice of element e holds the point ids ips[1:ngl] in that order?
+    # The match is by exact id. A slice that holds them in the opposite order
+    # is reported as reversed, and the caller refuses it.
+    function slice_of(e, ips)
+        for lf = 1:4
+            fwd = true; rev = true
+            for k = 1:ngl
+                fwd &= slice_ip(e, lf, k) == ips[k]
+                rev &= slice_ip(e, lf, ngl - k + 1) == ips[k]
+            end
+            fwd && return (lf, false)
+            rev && return (lf, true)
+        end
+        return (0, false)
+    end
+
+    n_ncf = length(mesh.non_conforming_facets)
+    n_ncf == mesh.num_ncf || error("build_dg_mortars_2D!: non_conforming_facets has $n_ncf entries but num_ncf = $(mesh.num_ncf)")
+    pface = Dict{Tuple{Int,Int},Int}()          # (p, lfp) => row in dg_ncfp_*
+    for idx = 1:n_ncf
+        ncf  = mesh.non_conforming_facets[idx]
+        c    = Int(ncf[1])
+        p    = Int(ncf[2])
+        half = Int(ncf[4])
+        (half == 1 || half == 2) || error("build_dg_mortars_2D!: mortar entry $idx has half = $half, expected 1 or 2")
+        mesh.ad_lvl[c] == mesh.ad_lvl[p] + 1 || error("build_dg_mortars_2D!: mortar entry $idx (child $c at level $(mesh.ad_lvl[c]), parent $p at level $(mesh.ad_lvl[p])) is not a one-level 2:1 face")
+        ipc = @view mesh.IPc_list[:, idx]
+        ipp = @view mesh.IPp_list[:, idx]
+        lfc, revc = slice_of(c, ipc)
+        lfp, revp = slice_of(p, ipp)
+        lfc != 0 || error("build_dg_mortars_2D!: the child trace of mortar entry $idx (element $c) matches no slice of connijk")
+        lfp != 0 || error("build_dg_mortars_2D!: the parent trace of mortar entry $idx (element $p) matches no slice of connijk")
+        (revc || revp) && error("build_dg_mortars_2D!: a trace of mortar entry $idx runs against its slice (child reversed: $revc, parent reversed: $revp). The projection operators assume ascending traces")
+        # Unit normal from the child's slice, turned to point out of the
+        # child, which is toward the parent.
+        tx = mesh.x[ipc[ngl]] - mesh.x[ipc[1]]; ty = mesh.y[ipc[ngl]] - mesh.y[ipc[1]]
+        Lc = hypot(tx, ty)
+        nx = ty / Lc; ny = -tx / Lc
+        fcx = zero(TF); fcy = zero(TF)
+        for k = 1:ngl
+            fcx += mesh.x[ipc[k]] / ngl; fcy += mesh.y[ipc[k]] / ngl
+        end
+        ecx, ecy = cent(c)
+        if nx * (fcx - ecx) + ny * (fcy - ecy) < 0
+            nx = -nx; ny = -ny
+        end
+        Lp = hypot(mesh.x[ipp[ngl]] - mesh.x[ipp[1]], mesh.y[ipp[ngl]] - mesh.y[ipp[1]])
+        push!(mesh.dg_ncf_c, c);        push!(mesh.dg_ncf_p, p)
+        push!(mesh.dg_ncf_half, half)
+        push!(mesh.dg_ncf_lfc, lfc);    push!(mesh.dg_ncf_lfp, lfp)
+        push!(mesh.dg_ncf_nx, nx);      push!(mesh.dg_ncf_ny, ny)
+        # Face Jacobians: half the length of each side.
+        push!(mesh.dg_ncf_Jfc, Lc / 2); push!(mesh.dg_ncf_Jfp, Lp / 2)
+        # One row for each parent face, holding its two child rows by half.
+        row = get!(pface, (p, lfp)) do
+            push!(mesh.dg_ncfp_p, p); push!(mesh.dg_ncfp_lfp, lfp)
+            push!(mesh.dg_ncfp_h1, 0); push!(mesh.dg_ncfp_h2, 0)
+            length(mesh.dg_ncfp_p)
+        end
+        slot = half == 1 ? mesh.dg_ncfp_h1 : mesh.dg_ncfp_h2
+        slot[row] == 0 || error("build_dg_mortars_2D!: parent face (element $p, slice $lfp) has two children that claim half $half")
+        slot[row] = idx
+    end
+
+    n_pf = length(mesh.dg_ncfp_p)
+    for r = 1:n_pf
+        (mesh.dg_ncfp_h1[r] != 0 && mesh.dg_ncfp_h2[r] != 0) || error("build_dg_mortars_2D!: parent face (element $(mesh.dg_ncfp_p[r]), slice $(mesh.dg_ncfp_lfp[r])) is missing a child half")
+    end
+    println(" # DG mortar faces: ", n_pf, " parent faces (", n_ncf, " child halves)")
+    return nothing
 end
 
 function  add_high_order_nodes_volumes!(mesh::St_mesh, lgl, SD::NSD_3D, elm2pelm)

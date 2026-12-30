@@ -249,7 +249,7 @@ function surface_rhs_el!(params, uaux, connijk, qe, mesh, time,
 
     # --- 2:1 mortar faces ------------------------------------------------
     # One parent face against two child halves (mesh.dg_ncfp_*, built by
-    # build_dg_faces_2D!). Per half h: evaluate the parent trace at the
+    # build_dg_mortars_2D!). Per half h: evaluate the parent trace at the
     # child's nodes with interp[:,:,h], take the numerical flux there
     # against the child trace, and apply the child correction exactly as on
     # a conforming face. The parent then takes the L2 projection of the two

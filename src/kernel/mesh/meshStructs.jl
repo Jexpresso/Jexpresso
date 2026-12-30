@@ -281,7 +281,7 @@ Base.@kwdef mutable struct St_mesh{TInt, TFloat, backend}
     dg_face_ny::Vector{TFloat}  = TFloat[]   # unit normal (L→R), y component
     dg_face_Jf::Vector{TFloat}  = TFloat[]   # face Jacobian = edge length / 2 (straight edges)
     # ------------------------------------------------------------------
-    # DG (DiscGal) 2:1 mortar faces — built by build_dg_faces_2D! from the
+    # DG (DiscGal) 2:1 mortar faces — built by build_dg_mortars_2D! from the
     # p4est non-conforming glue (non_conforming_facets + IPc_list/IPp_list),
     # consumed by the mortar loop in surface_rhs_el!(::NSD_2D). Entries are
     # indexed in non_conforming_facets order, so IPc_list[:, idx] /

@@ -39,7 +39,7 @@ end
 
 function user_bc_dirichlet!(q, coords, t::AbstractFloat, tag::String, qbdy::AbstractArray, nx::AbstractFloat, ny::AbstractFloat,qe,::PERT)
 #    if (tag == "free_slip")
-      
+      y = coords[2]   # one node's coordinates: the height is coords[2]
       if (y<=14950) #(abs(x) < 119500.0 && y<= 19950.0)
         qnl = nx*(q[2]+qe[2]) + ny*(q[3]+qe[3])
         qbdy[2] = (q[2]+qe[2] - qnl*nx) - qe[2]
@@ -70,6 +70,9 @@ end
 
 function user_bc_dirichlet_gpu(q,qe,coords,t,nx,ny,qbdy,lpert)
     T = eltype(q)
+    u = qbdy[2]
+    v = qbdy[3]
+    y = coords[2]
     if (y<=14990 && abs(nx)<1) #(abs(x) < 119500.0 && y<= 19950.0)
         qnl = nx*(q[2]+qe[2]) + ny*(q[3]+qe[3])
         u = (q[2]+qe[2] - qnl*nx) - qe[2]

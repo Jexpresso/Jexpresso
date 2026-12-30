@@ -274,7 +274,10 @@ const _CACHE_FINGERPRINT_KEYS = (
 # the ghost fraction. The element counts change but no struct field does, so
 # the struct-shape signature cannot see this — it needs the manual bump.
 # v7: cached LES widths now default to the global scale.
-const _CACHE_SCHEMA_VERSION = 7
+# v8: the 2D terrain warp (warp_mesh!, :lwarp) now moves mesh.coords; before, it
+# moved only mesh.y, so the cached metrics of every 2D warped case are those of
+# the flat mesh.
+const _CACHE_SCHEMA_VERSION = 8
 
 # Signature of the field sets of the structs that get serialized into the
 # caches (St_mesh in the mesh cache, St_metrics in the SEM cache).

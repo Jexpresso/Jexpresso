@@ -16,8 +16,8 @@ end
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_uODE{T <: Real, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
 
-    check_number_type(T, "St_uODE") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     u::Arr1       = KernelAbstractions.zeros(backend, T, dims1)
     uaux::Arr2    = KernelAbstractions.zeros(backend, T, dims2)
@@ -28,6 +28,9 @@ Base.@kwdef mutable struct St_uODE{T <: Real, dims1, dims2, dims3, dims4, backen
 end
 function allocate_uODE(SD, npoin, T, backend; neqs=1)
 
+    check_number_type(T, "allocate_uODE") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_uODE for compatibility with ForwardDiff.jl
+    
     dims1 = (Int64(npoin)*Int64(neqs))
     dims2 = (Int64(npoin), Int64(neqs+1))
     dims3 = (Int64(npoin))
@@ -44,8 +47,8 @@ end
 
 Base.@kwdef mutable struct St_SolutionVars{T <: Real, dims1, nvars, backend, Arr1}
 
-    check_number_type(T, "St_SolutionVars") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     qnp1::Arr1  = KernelAbstractions.zeros(backend,  T, dims1) # qⁿ⁺¹
     qn::Arr1    = KernelAbstractions.zeros(backend,  T, dims1) # qⁿ
@@ -64,6 +67,9 @@ Base.@kwdef mutable struct St_SolutionVars{T <: Real, dims1, nvars, backend, Arr
 end
 function define_q(SD, nelem, npoin, ngl, qvars, T, backend; neqs=1, qoutvars=qvars)
 
+    check_number_type(T, "define_q") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_SolutionVars for compatibility with ForwardDiff.jl
+    
     dims1 = (Int64(npoin), Int64(neqs+1))
 
     Arr1 = typeof(KernelAbstractions.zeros(backend,  T, dims1))
@@ -80,8 +86,8 @@ end
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_rhs{T <: Real, dims1, dims2, backend, Arr1, Arr2}
 
-    check_number_type(T, "St_rhs") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     RHS::Arr1          = KernelAbstractions.zeros(backend,  T, dims1)
     RHS_visc::Arr1     = KernelAbstractions.zeros(backend,  T, dims1)
@@ -95,6 +101,9 @@ Base.@kwdef mutable struct St_rhs{T <: Real, dims1, dims2, backend, Arr1, Arr2}
 end
 function allocate_rhs(SD, nelem, npoin, ngl, T, backend; neqs=1)
 
+    check_number_type(T, "allocate_rhs") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_rhs for compatibility with ForwardDiff.jl
+    
     if SD == NSD_1D()
         dims1 = (Int64(npoin), Int64(neqs))
         dims2 = (Int64(nelem), Int64(ngl), Int64(neqs))
@@ -119,8 +128,8 @@ end
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_fluxes{T <: Real, dims1, dims2, backend, Arr1, Arr2}
 
-    check_number_type(T, "St_fluxes") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     F::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
     G::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
@@ -130,6 +139,9 @@ Base.@kwdef mutable struct St_fluxes{T <: Real, dims1, dims2, backend, Arr1, Arr
 end
 function allocate_fluxes(SD, npoin, ngl, T, backend; neqs=1)
 
+    check_number_type(T, "allocate_fluxes") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_fluxes for compatibility with ForwardDiff.jl
+    
     if SD == NSD_1D()
         dims1 = (Int64(ngl), Int64(neqs))
         dims2 = (Int64(ngl), Int64(neqs+1)) 
@@ -155,8 +167,8 @@ end
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_bdy_fluxes{T <: Real, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
 
-    check_number_type(T, "St_bdy_fluxes") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     F_surf::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
     S_face::Arr2 = KernelAbstractions.zeros(backend,  T, dims2)
@@ -166,6 +178,9 @@ end
 
 function allocate_bdy_fluxes(SD, nfaces, nedges, npoin, ngl, T, backend; neqs=1)
 
+    check_number_type(T, "allocate_bdy_fluxes") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_bdy_fluxes for compatibility with ForwardDiff.jl
+    
     if SD == NSD_1D()
         dims1 = (Int64(1), Int64(1))
         dims2 = (Int64(1), Int64(1))
@@ -193,13 +208,16 @@ end
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_fijk{T <: Real, dims1, backend, Arr1}
 
-    check_number_type(T, "St_fijk") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     fijk::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
 end
 function allocate_fijk(SD, ngl, T, backend; neqs=1)
 
+    check_number_type(T, "allocate_fijk") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_fijk for compatibility with ForwardDiff.jl
+    
     if SD == NSD_1D()
         dims1 = (Int64(ngl), Int64(neqs))
     elseif SD == NSD_2D()
@@ -219,12 +237,15 @@ end
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_∇f{T <: Real, dims1, backend, Arr1}
 
-    check_number_type(T, "St_∇f") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     ∇f_el::Arr1 = KernelAbstractions.zeros(backend,  T, dims1)
 end
 function allocate_∇f(SD, nelem, ngl, T, backend; neqs=1)
+
+    check_number_type(T, "allocate_∇f") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_∇f for compatibility with ForwardDiff.jl
     
     if SD == NSD_1D()
         dims1 = (Int64(nelem), Int64(ngl), 1) 
@@ -245,8 +266,8 @@ end
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_rhs_lag{T <: Real, dims1, dims2, backend, Arr1, Arr2}
 
-    check_number_type(T, "St_rhs_lag") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     RHS_lag::Arr1          = KernelAbstractions.zeros(backend,  T, dims1)
     RHS_visc_lag::Arr1     = KernelAbstractions.zeros(backend,  T, dims1)
@@ -259,6 +280,9 @@ Base.@kwdef mutable struct St_rhs_lag{T <: Real, dims1, dims2, backend, Arr1, Ar
 end
 function allocate_rhs_lag(SD, nelem_semi_inf, npoin, ngl, ngr, T, backend; neqs=1)
 
+    check_number_type(T, "allocate_rhs_lag") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_rhs_lag for compatibility with ForwardDiff.jl
+    
     if SD == NSD_1D()
         dims1 = (Int64(npoin), Int64(neqs))
         dims2 = (Int64(nelem_semi_inf), Int64(ngr), Int64(neqs)) 
@@ -281,8 +305,8 @@ end
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_fluxes_lag{T <: Real, dims1, dims2, backend, Arr1, Arr2}
 
-    check_number_type(T, "St_fluxes_lag") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     F_lag::Arr1= KernelAbstractions.zeros(backend,  T, dims1)
     G_lag::Arr1= KernelAbstractions.zeros(backend,  T, dims1)
@@ -292,6 +316,10 @@ Base.@kwdef mutable struct St_fluxes_lag{T <: Real, dims1, dims2, backend, Arr1,
 
 end
 function allocate_fluxes_lag(SD, ngl, ngr, T, backend; neqs=1)
+
+    check_number_type(T, "allocate_fluxes_lag") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_fluxes_lag for compatibility with ForwardDiff.jl
+    
     if SD == NSD_1D()
         dims1 = (Int64(ngr), Int64(neqs))
         dims2 = (Int64(ngr), Int64(neqs+1))
@@ -314,8 +342,8 @@ end
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_filter{T <: Real, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
 
-    check_number_type(T, "St_filter") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     q_t::Arr1   = KernelAbstractions.zeros(backend,  T, dims1)
     fqf::Arr1   = KernelAbstractions.zeros(backend,  T, dims1)
@@ -326,6 +354,9 @@ Base.@kwdef mutable struct St_filter{T <: Real, dims1, dims2, dims3, dims4, back
 end
 function allocate_filter(SD, nelem, npoin, ngl, T, backend; neqs=1, lfilter=false, ladapt=false)
 
+    check_number_type(T, "allocate_filter") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_filter for compatibility with ForwardDiff.jl
+    
     # `b` (dims3) is the element-local filter scratch, (nelem, ngl^d, neqs).
     # It is only consumed by DSS_nc_gather_rhs!/DSS_rhs! on the AMR path; with
     # ladapt == false filter! assembles straight into `B` (exactly like the GPU
@@ -385,8 +416,8 @@ end
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_filter_lag{T <: Real, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
 
-    check_number_type(T, "St_filter_lag") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     q_t_lag::Arr1  = KernelAbstractions.zeros(backend,  T, dims1)
     fqf_lag::Arr1  = KernelAbstractions.zeros(backend,  T, dims1)
@@ -396,6 +427,9 @@ Base.@kwdef mutable struct St_filter_lag{T <: Real, dims1, dims2, dims3, dims4, 
 end
 function allocate_filter_lag(SD, nelem_semi_inf, npoin, ngl, ngr, T, backend; neqs=1, lfilter=false)
 
+    check_number_type(T, "allocate_filter_lag") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_filter_lag for compatibility with ForwardDiff.jl
+    
     if lfilter
         # NOTE: b_lag (dims3) is no longer written by filter! -- the Laguerre
         # block is summed straight into B_lag inside the element loop (2D
@@ -455,8 +489,8 @@ end
 #-------------------------------------------------------------------------------------------
 Base.@kwdef mutable struct St_gpuAux{T <: Real, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
 
-    check_number_type(T, "St_gpuAux") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     flux_gpu::Arr1   = KernelAbstractions.zeros(backend, T, dims1)
     source_gpu::Arr2 = KernelAbstractions.zeros(backend, T, dims2)
@@ -465,6 +499,9 @@ Base.@kwdef mutable struct St_gpuAux{T <: Real, dims1, dims2, dims3, backend, Ar
 end
 function allocate_gpuAux(SD, nelem, nedges_bdy, nfaces_bdy, ngl, T, backend; neqs=1)
 
+    check_number_type(T, "allocate_gpuAux") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_gpuAux for compatibility with ForwardDiff.jl
+    
     if backend == CPU()
         dims1 = (1, 1, 1, 1)
         dims2 = dims1
@@ -497,8 +534,8 @@ end
 #
 Base.@kwdef mutable struct St_gpuAux_lag{T <: Real, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
 
-    check_number_type(T, "St_gpuAux_lag") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     flux_lag_gpu::Arr1   = KernelAbstractions.zeros(backend, T, dims1)
     source_lag_gpu::Arr2 = KernelAbstractions.zeros(backend, T, dims2)
@@ -507,6 +544,9 @@ Base.@kwdef mutable struct St_gpuAux_lag{T <: Real, dims1, dims2, dims3, backend
 end
 function allocate_gpuAux_lag(SD, nelem_semi_inf, nedges_bdy, nfaces_bdy, ngl, ngr, T, backend; neqs=1)
 
+    check_number_type(T, "allocate_gpuAux_lag") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_gpuAux_lag for compatibility with ForwardDiff.jl
+    
      if backend == CPU()
         dims1 = (1, 1, 1, 1)
         dims2 = dims1
@@ -564,8 +604,8 @@ end
 
 Base.@kwdef mutable struct St_gpuMoist{T <: Real, dims1, dims2, dims3, dims4, backend, Arr1, Arr2, Arr3, Arr4}
 
-    check_number_type(T, "St_gpuMoist") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     flux_micro::Arr1   = KernelAbstractions.zeros(backend, T, dims1)
     source_micro::Arr2 = KernelAbstractions.zeros(backend, T, dims2)
@@ -575,6 +615,9 @@ end
 
 function allocate_gpuMoist(SD, npoin, nelem, ngl, T, backend, lmoist; neqs=1)
 
+    check_number_type(T, "allocate_gpuMoist") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_gpuMoist for compatibility with ForwardDiff.jl
+    
     if backend == CPU() || lmoist == false
         dims1 = (1, 1, 1, 1)
         dims2 = dims1
@@ -599,8 +642,8 @@ end
 
 Base.@kwdef mutable struct St_ncfArrays{T <: Real, dims1, dims2, dims3, backend, Arr1, Arr2, Arr3}
 
-    check_number_type(T, "St_ncfArrays") #safeguard for T to be AbstractFloat, 
-                                    #while needing T<:Real above for compatibility with ForwardDiff.jl
+    #As a safeguard for T to be AbstractFloat, while needing T<:Real above for compatibility with ForwardDiff.jl,
+    #make sure that any function that calls this struct should also call check_number_type 
     
     q_el::Arr1      = KernelAbstractions.zeros(backend, T, dims1)
     q_el_pro::Arr1  = KernelAbstractions.zeros(backend, T, dims1)
@@ -610,6 +653,9 @@ end
 
 function allocate_ncfArrays(SD, num_ncf_pg, num_ncf_cg, ngl, T, backend; neqs=1)
 
+    check_number_type(T, "allocate_ncfArrays") #safeguard for T to be AbstractFloat, 
+                                    #while needing T<:Real in struct St_ncfArrays for compatibility with ForwardDiff.jl
+    
     if SD == NSD_1D() || SD == NSD_2D()
         dims1 = (Int64(ngl))
         dims2 = (Int64(num_ncf_pg * (ngl)), Int64(neqs))

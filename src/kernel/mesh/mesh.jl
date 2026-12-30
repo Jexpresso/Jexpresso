@@ -2345,7 +2345,10 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
 
 
     mesh.gnpoin    = MPI.Allreduce(isempty(mesh.ip2gip) ? 0 : maximum(mesh.ip2gip), MPI.MAX, comm)
-    if model isa JeForestModel
+    # Under DG every (element, i, j) is its own point, so the forest's vertex
+    # and edge owners, which follow the CG point layout, do not apply. A DG
+    # mesh takes its owners the way a DG mesh without a forest does.
+    if model isa JeForestModel && !(inputs[:AD] == DiscGal() && mesh.nsd == 2)
         mesh.gip2owner = _je_assign_gip_owner!(mesh, model, rank, backend)
     else
         mesh.gip2owner = find_gip_owner(mesh.ip2gip)

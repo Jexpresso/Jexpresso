@@ -469,6 +469,7 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
     else
         println_rank(" # Write initial condition to ", typeof(inputs[:outformat]),
                      " in ", inputs[:output_dir], " ........."; msg_rank = rank)
+        inputs[:lincompressible] && ins_before_output!(u, params, Float64(inputs[:tinit]))
         write_output(params.SD, u, params.uaux, inputs[:tinit], idx,
                      params.mesh, params.mp,
                      params.connijk_original, params.poin_in_bdy_face_original,
@@ -698,12 +699,13 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
 
                 ad_lvl_max = MPI.Allreduce(maximum(prob.p.mesh.ad_lvl; init=0), MPI.MAX, comm)
                 dt         = Float32(inputs[:Δt]/amr_dt_divisor(inputs, ad_lvl_max))
-                computeCFL(integrator.p.mesh.npoin, integrator.p.qp.neqs,
+                inputs[:lincompressible] || computeCFL(integrator.p.mesh.npoin, integrator.p.qp.neqs,
                         integrator.p.mp, integrator.p.uaux[:,end], Float32(dt),
                         integrator.p.mesh.Δeffective_s,
                         integrator,
                         integrator.p.SD; visc=inputs[:μ])
             # end
+            inputs[:lincompressible] && ins_before_output!(integrator.u, integrator.p, integrator.t)
             # _UAUX_DUMP_SYNC: 同上（写 output_dir 的 dump）
             u2uaux!(integrator.p.uaux, integrator.u, integrator.p.neqs, integrator.p.mesh.npoin)
             write_output(integrator.p.SD, integrator.u, integrator.p.uaux, integrator.t, idx,

@@ -1,0 +1,15 @@
+# Variables whose gradients the viscous term diffuses (velocity), and output variables.
+function user_primitives!(u, qe, uprimitive, ::TOTAL)
+    uprimitive[1] = u[1]
+    for c = 2:3
+        uprimitive[c] = u[c]/u[1]
+    end
+end
+
+function user_uout!(ip, ::TOTAL, uout, u, qe; p = 0.0, kwargs...)
+    uout[1] = u[1]
+    for c = 2:3
+        uout[c] = u[c]/u[1]
+    end
+    uout[4] = p
+end

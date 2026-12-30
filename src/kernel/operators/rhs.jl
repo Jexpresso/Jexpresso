@@ -1106,7 +1106,8 @@ function _build_rhs!(RHS, u, params, time)
     #-----------------------------------------------------------------------------------
     # Viscous rhs:
     #-----------------------------------------------------------------------------------
-    if (params.inputs[:lvisc] == true)
+    # (left out when INS_IMEX asks for the explicit part: it treats viscosity implicitly)
+    if (params.inputs[:lvisc] == true) && !(hasproperty(params, :ins) && params.ins.split)
 
         lvgpu = lrgpu && rhs_gpu_visc_on(params)
         if lvgpu
@@ -1181,7 +1182,11 @@ function _build_rhs!(RHS, u, params, time)
         end
     else
         @timeit_debug JEXPRESSO_TIMER "DSS_global_RHS" DSS_global_RHS!(@view(params.RHS[:,:]), params.g_dss_cache, params.neqs)
-        params.bc_cons === nothing || apply_bc_constraints_rhs!(params.RHS, params.bc_cons)
+        if hasproperty(params, :ins)            # incompressible: pressure force, then the constraints
+            @timeit_debug JEXPRESSO_TIMER "ins_project_rhs" ins_project_rhs!(params, time)
+        else
+            params.bc_cons === nothing || apply_bc_constraints_rhs!(params.RHS, params.bc_cons)
+        end
     end
     
     #if (rem(time, Δt) == 0 && time > 0.0)

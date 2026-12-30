@@ -75,6 +75,16 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
        inputs[:lRT_problem] = false
     end
 
+    # Incompressible Navier-Stokes (src/kernel/solvers/incompressible/README.md)
+    if(!haskey(inputs, :lincompressible))
+       inputs[:lincompressible] = false
+    end
+    if inputs[:lincompressible]
+        get!(inputs, :incomp_rtol_p, 1.0e-8)         # relative tolerance, pressure solve
+        get!(inputs, :incomp_rtol_u, 1.0e-10)        # relative tolerance, implicit viscosity (INS_IMEX)
+        get!(inputs, :incomp_maxiter, 5000)          # CG iterations per solve
+    end
+
     if(!haskey(inputs, :lRT_from_data))
        inputs[:lRT_from_data] = false
     end

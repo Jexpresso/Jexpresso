@@ -1,0 +1,213 @@
+#==============================================================================
+ Tests of incompressible flow (src/kernel/solvers/incompressible).
+
+     julia --project=. test/incompressible/runtests_standalone.jl [group ...]
+
+ Groups: operators, order, advection, bc, density, box3d, cavity (default: all). They also
+ run under mpiexec, with the same tolerances.
+==============================================================================#
+include("setup_case.jl")
+include("ghia.jl")
+using Test
+
+const GROUPS = isempty(ARGS) ? ["operators", "order", "advection", "bc", "density", "box3d", "cavity"] : copy(ARGS)
+on(g) = g in GROUPS
+say(args...) = RANK == 0 && (println("  ", args...); flush(stdout))
+sci(x) = @sprintf("%.2e", x)
+const BDF2, CNAB2 = J.INS_IMEX(:BDF2), J.INS_IMEX(:CNAB2)
+name(a) = a isa J.INS_IMEX ? string(a.scheme) : "SSPRK33"
+
+err(case; over...) = (q = run_incomp(case; over...); errors(q...))
+
+"""
+Run `case` with another exact solution, exact(x..., t) -> (p, u, v(, w)), as initial and
+boundary data (Dirichlet on every boundary that is not periodic).
+"""
+function err_exact(case, nd, exact; over...)
+    setup_case(case; over...)                      # load the case's files, then replace two hooks
+    @eval J const_exact() = $exact
+    if nd == 2
+        @eval J function user_bc_dirichlet!(q, coords, t::AbstractFloat, tag::String, qbdy::AbstractArray, nx, ny, qe, ::TOTAL)
+            qbdy[2:3] .= q[1] .* const_exact()(coords[1], coords[2], t)[2:3]
+        end
+    else
+        @eval J function user_bc_dirichlet!(q, coords, t::AbstractFloat, tag, qbdy::AbstractArray, nx, ny, nz,
+                                            xmin, xmax, ymin, ymax, zmin, zmax, qe, ::TOTAL)
+            qbdy[2:4] .= q[1] .* const_exact()(coords[1], coords[2], coords[3], t)[2:4]
+        end
+    end
+    i, p, u = setup_case(case; over...)
+    X = p.mesh.coords; n = p.mesh.npoin; ρ = u[1]
+    for ip = 1:n
+        a = exact(X[1:nd, ip]..., 0.0); e = exact(X[1:nd, ip]..., i[:tend])
+        for c = 1:nd
+            u[c*n + ip] = ρ*a[1+c]; p.qp.qe[ip, 1+c] = ρ*e[1+c]
+        end
+        p.qp.qe[ip, nd+2] = e[1]
+    end
+    _loaded[] = ""                                 # the next case reloads its own files
+    return errors(Base.invokelatest(integrate, i, p, u)...)
+end
+
+if on("operators")
+    @testset "operators" begin
+        i, p, _ = setup_case("lidCavity2d"; nop = 4)
+        s = p.ins; g, w, di = s.g, s.w, s.g.inner
+        x, y = p.mesh.coords[1, :], p.mesh.coords[2, :]
+        coef = @. 1 + 0.5sin(3x)*y
+        a = reshape(@.(sin(7x + 3y) + x*y), :, 1); b = reshape(@.(cos(5x*y) - y), :, 1)
+        Ka, Kb = similar(a), similar(a)
+        J.ins_stiffness!(Ka, a, coef, g, w); J.ins_stiffness!(Kb, b, coef, g, w)
+        @test J.ins_dot(di, b, Ka) ≈ J.ins_dot(di, a, Kb) rtol = 1e-12
+        @test maximum(abs, J.ins_stiffness!(Kb, ones(g.npoin, 1), coef, g, w)) < 1e-12
+        @test J.ins_dot(di, g.M, s.one) ≈ 1.0
+        dv = zeros(g.npoin)
+        @test maximum(abs, J.ins_divergence!(dv, [x.^2 .* y  -x .* y.^2], g, w) .* g.Minv) < 1e-11
+        if NRANKS == 1
+            d = J.ins_stiffness_diag(coef, g); e = zeros(g.npoin, 1)
+            for ip = 1:97:g.npoin
+                fill!(e, 0); e[ip] = 1
+                @test J.ins_stiffness!(Kb, e, coef, g, w)[ip] ≈ d[ip] rtol = 1e-12
+            end
+        end
+        # corner modes: E and Eᵀ are transposes, constants survive, sums are preserved
+        Ea = copy(a); Ea[s.cm.isslave] .= 0; a0 = copy(Ea); J.ins_corner_fill!(Ea, s.cm)
+        Eb = J.ins_corner_gather!(copy(b), s.cm, g)
+        @test J.ins_dot(di, Ea, b) ≈ J.ins_dot(di, a0, Eb) rtol = 1e-12
+        @test J.ins_dot(di, Eb, s.one) ≈ J.ins_dot(di, b, s.one) rtol = 1e-12
+        one_ = reshape(copy(s.onep), :, 1); J.ins_corner_fill!(one_, s.cm)
+        @test one_ ≈ ones(g.npoin, 1)
+    end
+end
+
+if on("order")
+    @testset "Taylor-Green, order in time" begin
+        for alg in (BDF2, CNAB2)
+            e = [err("taylorGreen2d"; ode_solver = alg, Δt = dt) for dt in (0.05, 0.025)]
+            ou, op = log2.(e[1] ./ e[2]); say(name(alg), " order: u ", round(ou; digits = 2), ", p ", round(op; digits = 2))
+            @test 1.9 < ou < 2.1 && 1.9 < op < 2.1
+        end
+        e = err("taylorGreen2d"; Δt = 0.01); say("SSPRK33 eu ", sci(e[1]), " ep ", sci(e[2]))
+        @test all(e .< 2e-8)
+        # a stop that is not a multiple of Δt: one short step, then a much longer one
+        for alg in (BDF2, CNAB2)
+            i, p, u = setup_case("taylorGreen2d"; ode_solver = alg, Δt = 0.025)
+            e = errors(Base.invokelatest(integrate, i, p, u; tstops = [0.5, 0.505])...)
+            say(name(alg), " with an irregular stop: eu ", sci(e[1])); @test e[1] < 2e-5
+        end
+        # only ν = μ/ρ matters for the velocity, and p scales with ρ
+        a = err("taylorGreen2d"; ode_solver = BDF2, Δt = 0.05)
+        b = err("taylorGreen2d"; ode_solver = BDF2, Δt = 0.05, rho0 = 2.5, μ = [0.0, 0.125, 0.125])
+        @test b[1] ≈ a[1] rtol = 1e-3
+        @test b[2] ≈ 2.5a[2] rtol = 1e-3
+    end
+end
+
+# In Taylor-Green flow the advection is a gradient: only this group sees an error in it.
+if on("advection")
+    @testset "Kovasznay flow, Re = 40" begin
+        λ = 20 - sqrt(400 + 4π^2)
+        kov(x, y, t) = (-0.5*exp(2λ*x), 1 - exp(λ*x)*cos(2π*y), λ/(2π)*exp(λ*x)*sin(2π*y))
+        for (alg, nop, dt, tol) in ((BDF2, 3, 0.0025, 1e-4), (CNAB2, 3, 0.0025, 1e-4), (BDF2, 5, 0.001, 5e-6), (J.SSPRK33(), 4, 0.001, 1e-5))
+            e = err_exact("channel2d", 2, kov; nop = nop, Δt = dt, tend = 0.05, ode_solver = alg, μ = [0.0, 0.025, 0.025])
+            say("Kovasznay ", name(alg), " nop ", nop, " eu ", sci(e[1]), " ep ", sci(e[2]))
+            @test e[1] < tol && e[2] < 2e-3
+        end
+    end
+end
+
+if on("bc")
+    @testset "inflow, outlet, no slip, free slip" begin
+        e = err("channel2d"; Δt = 0.05, tend = 6.0); say("channel2d from rest: eu ", sci(e[1]), " ep ", sci(e[2]))
+        @test e[1] < 2e-6 && e[2] < 5e-4
+    end
+    if NRANKS == 1
+        @testset "1D, unsteady inflow and body force" begin
+            for alg in (J.SSPRK33(), BDF2)
+                e = err("channel1d"; ode_solver = alg); say("channel1d ", name(alg), " eu ", sci(e[1]), " ep ", sci(e[2]))
+                @test e[1] < 5e-5 && e[2] < 2e-3
+            end
+        end
+    end
+end
+
+if on("density")
+    # density carried by a uniform flow: mass and momentum use the same fluxes, so u stays uniform
+    @testset "advected density, ratio 10" begin
+        for alg in (J.SSPRK33(), BDF2)
+            over = (μ = [0.0, 0.01, 0.01], tend = 0.25, Δt = 0.005, ode_solver = alg)
+            setup_case("taylorGreen2d"; over...)
+            @eval J function user_flux!(F, G, SD::NSD_2D, q, qe, mesh::St_mesh, ::CL, ::TOTAL; neqs = 3, ip = 1)
+                u = q[2]/q[1]; v = q[3]/q[1]
+                F[1] = q[2]; F[2] = q[2]*u; F[3] = q[3]*u
+                G[1] = q[3]; G[2] = q[2]*v; G[3] = q[3]*v
+            end
+            i, p, u = setup_case("taylorGreen2d"; over...)
+            X = p.mesh.coords; n = p.mesh.npoin
+            r(x, y) = 1 + 9exp(-4*(sin(x/2)^2 + sin(y/2)^2))
+            for ip = 1:n
+                u[ip] = r(X[1, ip], X[2, ip]); u[n+ip] = u[ip]; u[2n+ip] = 0.5u[ip]
+            end
+            q, pr, p = Base.invokelatest(integrate, i, p, u)
+            on_ = p.ins.g.M .> 0
+            @test maximum(abs, (q[:, 2] ./ q[:, 1] .- 1)[on_]) < 1e-11
+            @test maximum(abs, (q[:, 3] ./ q[:, 1] .- 0.5)[on_]) < 1e-11
+            eρ = maximum(abs(q[k, 1] - r(X[1, k] - 0.25, X[2, k] - 0.125)) for k = 1:n if on_[k])
+            say("advected density ", name(alg), ": error ", sci(eρ)); @test eρ < 2e-3
+        end
+        _loaded[] = ""
+    end
+    # stratified fluid at rest under gravity in a closed box: ∇p = -ρ g, u = 0
+    @testset "hydrostatic balance, ratio 10" begin
+        for alg in (J.SSPRK33(), BDF2)
+            over = (nop = 5, tend = 0.1, Δt = 0.0025, ode_solver = alg, lsource = true)
+            setup_case("lidCavity2d"; over...)
+            @eval J user_bc_dirichlet!(q, coords, t::AbstractFloat, tag::String, qbdy::AbstractArray, nx, ny, qe, ::TOTAL) = (qbdy[2] = 0.0; qbdy[3] = 0.0)
+            @eval J user_source!(S, q, qe, npoin::Int64, ::CL, ::TOTAL; kwargs...) = (S[1] = 0.0; S[2] = 0.0; S[3] = -q[1])
+            i, p, u = setup_case("lidCavity2d"; over...)
+            Y = p.mesh.coords[2, :]; n = p.mesh.npoin
+            u[1:n] .= 5.5 .- 4.5 .* tanh.((Y .- 0.5) ./ 0.2)
+            q, pr, p = Base.invokelatest(integrate, i, p, u)
+            umax = J.ins_max(p.ins.g.inner, maximum(abs, q[:, 2:3] ./ q[:, 1]))
+            pe = -(5.5 .* Y .- 0.9 .* log.(cosh.((Y .- 0.5) ./ 0.2)))
+            d = pr .- pe; d .-= J.ins_dot(p.ins.g.inner, d, p.ins.g.M)
+            ep = J.ins_max(p.ins.g.inner, maximum(abs, d))
+            say("hydrostatic ", name(alg), ": max |u| ", sci(umax), ", pressure error ", sci(ep))
+            @test umax < 1e-3 && ep < 1e-2
+        end
+        _loaded[] = ""
+    end
+end
+
+if on("box3d")
+    @testset "3D ABC flow" begin
+        e = [err("abc3d"; tend = 0.1, Δt = dt) for dt in (0.02, 0.01)]
+        say("abc3d BDF2 eu ", sci(e[1][1]), " -> ", sci(e[2][1]))
+        @test e[2][1] < 5e-4 && log2(e[1][1]/e[2][1]) > 1.8
+        e = err("abc3d"; tend = 0.02, Δt = 0.002, ode_solver = J.SSPRK33()); say("abc3d SSPRK33 eu ", sci(e[1]))
+        @test e[1] < 1e-4
+    end
+    @testset "closed 3D box (edges and vertices)" begin
+        L = 1.0e4; ν = 0.05L                       # 20 x 10 x 20 km: also a test of the scaling
+        function abc(x, y, z, t)
+            k = π/L; F = exp(-ν*k^2*t)
+            u = (sin(k*z) + 0.6cos(k*y))*F; v = (0.8sin(k*x) + cos(k*z))*F; w = (0.6sin(k*y) + 0.8cos(k*x))*F
+            return (-0.5*(u^2 + v^2 + w^2), u, v, w)
+        end
+        e = [err_exact("abc3d", 3, abc; nop = nop, μ = [0.0, ν, ν, ν], Δt = 0.005L, tend = 0.05L,
+                       gmsh_filename = "./meshes/gmsh_grids/hexa_TFI_2x2x2.msh") for nop in (5, 7)]
+        say("box3d eu ", sci(e[1][1]), " (nop 5) ", sci(e[2][1]), " (nop 7)")
+        @test e[2][1] < 2e-3 && e[2][1] < e[1][1]
+    end
+end
+
+if on("cavity")
+    @testset "lid-driven cavity, Re = 100" begin
+        q, pr, p = run_incomp("lidCavity2d"; nop = 4, Δt = 0.01, tend = 10.0)
+        s = p.ins
+        e = J.ins_max(s.g.inner, ghia_error(q[:, 2:3], p)[1]); pm = J.ins_max(s.g.inner, maximum(abs, pr))
+        say("cavity: largest difference with Ghia et al. ", round(e; digits = 4), ", max |p| ", round(pm; digits = 2))
+        @test e < 0.02
+        @test pm < 5                               # grew without bound before corner_modes.jl
+    end
+end

@@ -344,6 +344,13 @@ include(joinpath( "kernel", "solvers", "hevi", "imex3d.jl"))
 
 include(joinpath( "kernel", "solvers", "TimeIntegrators.jl"))
 
+# Incompressible flow: pressure solve in rhs! and implicit-viscosity integrator (:lincompressible => true)
+include(joinpath( "kernel", "solvers", "incompressible", "operators.jl"))
+include(joinpath( "kernel", "solvers", "incompressible", "boundary.jl"))
+include(joinpath( "kernel", "solvers", "incompressible", "corner_modes.jl"))
+include(joinpath( "kernel", "solvers", "incompressible", "projection.jl"))
+include(joinpath( "kernel", "solvers", "incompressible", "integrator.jl"))
+
 # Proper Orthogonal Decomposition and the reduced-order-model basis it builds.
 # pod_core.jl is the decomposition itself and depends on nothing in Jexpresso;
 # pod.jl is what samples a running case and writes the result out. Included

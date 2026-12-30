@@ -767,6 +767,12 @@ function params_setup(sem,
 
     println_rank(" # Build arrays and params ................................ DONE"; msg_rank = rank, suppress = sem.mesh.msg_suppress)
 
+    # incompressible flow: rhs! finds the pressure solver as `p.ins`
+    INS_PRESSURE[] = Float64[]
+    if inputs[:lincompressible]
+        params = merge(params, (ins = build_ins_solver(params, inputs),))
+    end
+
     return params, u
     
 end

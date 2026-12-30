@@ -56,6 +56,13 @@ function call_user_uout(uout, u, qe, mp, ET, npoin, nvar, noutvar; μ_dsgs_pnode
         # user_uout! reads them per point on the host, so hand it a host view
         # (one D2H per field, output time only).  No-op for host allocation.
         mp = host_microphysics(mp)
+        if !isempty(INS_PRESSURE[])      # incompressible flow: the pressure is not part of the state
+            for ip=1:npoin
+                user_uout!(ip, ET, @view(uout[ip,1:noutvar]), @view(u[ip,:]), @view(qe[ip,:]);
+                           mp=mp, μ_dsgs_pnode=μ_dsgs_pnode, p=INS_PRESSURE[][ip])
+            end
+            return nothing
+        end
         for ip=1:npoin
             user_uout!(ip, ET, @view(uout[ip,1:noutvar]), @view(u[ip,:]), @view(qe[ip,:]);
                        mp=mp, μ_dsgs_pnode=μ_dsgs_pnode)

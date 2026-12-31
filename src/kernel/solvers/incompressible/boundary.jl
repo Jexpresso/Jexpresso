@@ -11,7 +11,7 @@
 struct InsBC
     node::Vector{Int}           # nodes with constrained velocity
     P::Matrix{Float64}          # (nd*nd, nnode) projector on their free directions
-    fixed::BitMatrix            # (npoin, nd): components with a prescribed value
+    fixed::BitMatrix            # (npoin, neqs-1): prescribed values, momentum first
     pnode::Vector{Int}          # outlet nodes and their pressure
     pval::Vector{Float64}
     has_p::Bool                 # any outlet, over all ranks
@@ -20,11 +20,11 @@ end
 
 function build_ins_bc(bc, g::InsGeometry, params, inputs)
     nd = g.nd
-    fixed = falses(g.npoin, nd)
+    fixed = falses(g.npoin, params.neqs-1)
     normals = Dict{Int,Matrix{Float64}}()
     psum = zeros(g.npoin, 2)                    # sum of outlet pressures, number of outlets
     if bc !== nothing
-        fixed .= @view bc.fixmask[:, 2:nd+1]
+        fixed .= @view bc.fixmask[:, 2:params.neqs]
         for (k, ip) in enumerate(bc.np_ip)
             normals[ip] = I - reshape(bc.np_P[:, k], nd, nd)
         end
@@ -39,7 +39,7 @@ function build_ins_bc(bc, g::InsGeometry, params, inputs)
     ins_dss!(psum, g)
     node = Int[]; P = Vector{Float64}[]
     for ip = 1:g.npoin
-        any(@view fixed[ip, :]) || haskey(normals, ip) || continue
+        any(@view fixed[ip, 1:nd]) || haskey(normals, ip) || continue
         S = get(normals, ip, zeros(nd, nd)) + Diagonal([fixed[ip, c] ? 1.0 : 0.0 for c = 1:nd])
         E = eigen(Symmetric(S))
         Q = Matrix{Float64}(I, nd, nd)
@@ -77,25 +77,28 @@ end
 Prescribed velocity at time `t` in the fixed components of `V`, zero elsewhere. A node on
 several boundary entities takes the average of the values they give.
 """
-function ins_bc_velocity!(V, b::InsBC, bc, q, ρ, t, params, g::InsGeometry)
-    fill!(V, 0.0); fill!(b.cnt, 0.0)
+ins_bc_velocity!(V, b::InsBC, bc, q, ρ, t, params, g::InsGeometry) = ins_bc_values!(V, b, bc, q, ρ, t, params, g, 2:g.nd+1)
+
+"The same for the equations `eqs`, one column of `V` each: their prescribed value divided by ρ."
+function ins_bc_values!(V, b::InsBC, bc, q, ρ, t, params, g::InsGeometry, eqs)
+    cnt = @view b.cnt[:, 1:length(eqs)]
+    fill!(V, 0.0); fill!(cnt, 0.0)
     bc === nothing && return V
-    nd = g.nd
     _ins_each_bc(bc, params, q, t) do e, ip, qbdy
-        for c = 1:nd
-            if b.fixed[ip, c] && _bc_isset(qbdy[1+c])
-                V[ip, c] += qbdy[1+c]/ρ[ip]
-                b.cnt[ip, c] += 1
+        for (c, ieq) in enumerate(eqs)
+            if b.fixed[ip, ieq-1] && _bc_isset(qbdy[ieq])
+                V[ip, c] += qbdy[ieq]/ρ[ip]
+                cnt[ip, c] += 1
             end
         end
     end
-    ins_dss!(V, g); ins_dss!(b.cnt, g)
-    @inbounds for i in eachindex(V)
-        b.fixed[i] || continue
-        b.cnt[i] > 0 || error("Incompressible solver: user_bc_dirichlet! prescribed a momentum component at the ",
-                              "start of the run but gives it no value at t = $t. Which variables a boundary ",
-                              "prescribes must not change in time.")
-        V[i] /= b.cnt[i]
+    ins_dss!(V, g); ins_dss!(cnt, g)
+    @inbounds for (c, ieq) in enumerate(eqs), ip = 1:g.npoin
+        b.fixed[ip, ieq-1] || continue
+        cnt[ip, c] > 0 || error("Incompressible solver: user_bc_dirichlet! prescribed a variable at the ",
+                                "start of the run but gives it no value at t = $t. Which variables a boundary ",
+                                "prescribes must not change in time.")
+        V[ip, c] /= cnt[ip, c]
     end
     return V
 end

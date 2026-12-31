@@ -21,6 +21,7 @@ be found before `user_flux!`, because it depends on the divergence of the fluxes
 | `projection.jl` | pressure solve inside `rhs!`, output pressure, diagnostics, input checks |
 | `integrator.jl` | `INS_IMEX`: implicit viscosity, one pressure solve per step |
 | `boundary.jl` | constrained velocity directions and outlets, from `bc_constraints.jl` |
+| `multilevel.jl` | preconditioner of the pressure solve |
 | `corner_modes.jl` | pressure modes at corners that the velocity cannot see |
 | `operators.jl` | matrix-free operators (one set for 1D, 2D, 3D) and conjugate gradients |
 
@@ -35,12 +36,18 @@ be found before `user_flux!`, because it depends on the divergence of the fluxes
 `INS_IMEX(:BDF2)` is the usual choice. `:CNAB2` is slightly more accurate for smooth flows, but it
 hardly damps the oscillations of an impulsive start. The advective CFL limits Δt in all of them.
 
-`INS_IMEX` needs `:visc_model => AV()` and a state of density and momentum only. With an explicit
-integrator the state may have more equations after the momentum (not tested yet).
+`INS_IMEX` needs `:visc_model => AV()`.
+
+The filter (`:lfilter`) acts on the velocity before the pressure correction in `INS_IMEX`, so it
+does not add to ∇·u. With an explicit integrator it acts after the step, and the next pressure
+solve removes the divergence it leaves.
 
 ## Setting up a case
 
 - **State** (`initialize.jl`): `ρ, ρu(, ρv(, ρw))`.
+- **More equations** may follow the momentum, e.g. `ρT` (`heatedCavity2d`). `INS_IMEX` treats their
+  diffusion implicitly as ∇·(μ∇(q/ρ)), with the equation's own entry of `:μ`, so `user_primitives!`
+  must return q/ρ for them.
 - **Fluxes** (`user_flux!`): without the pressure. For constant density set the mass flux to zero.
   For variable density use `ρu`: mass and momentum then share the same fluxes.
 - **Viscosity**: `:lvisc => true`, `:visc_model => AV()`, `:μ => [0.0, μ, μ]` (dynamic viscosity),
@@ -55,7 +62,8 @@ integrator the state may have more equations after the momentum (not tested yet)
 Without an outlet p has zero mean, and the prescribed velocities must have no net flux (there is a
 warning otherwise).
 
-Other inputs: `:incomp_rtol_p` (1e-8), `:incomp_rtol_u` (1e-10), `:incomp_maxiter` (5000).
+Other inputs: `:incomp_rtol_p` (1e-8), `:incomp_rtol_u` (1e-10), `:incomp_maxiter` (5000),
+`:incomp_precond` (`:multilevel`, or `:jacobi`).
 
 ## Limits
 
@@ -63,20 +71,19 @@ Other inputs: `:incomp_rtol_p` (1e-8), `:incomp_rtol_u` (1e-10), `:incomp_maxite
   and restart stop the run with a message.
 - Viscosity is ∇·(μ∇u) with one constant μ. SGS models have not been tested.
 - ∇·u is zero to discretization accuracy, not to round-off.
-- The pressure solve uses conjugate gradients with a Jacobi preconditioner and dominates the cost.
-  Its iterations grow with the mesh and the order: large 3D runs need a multilevel preconditioner.
-- Free slip has been tested on a wall aligned with the axes only.
+- The pressure solve takes 8 to 35 iterations whatever the mesh (100 to 8700 elements, density ratios
+  up to 1000; the high end is for thin elements). The coarse part, one unknown per element vertex, is
+  solved on rank 0: this will limit runs on many ranks, which have not been tried.
 
 ## Towards multiphase flow
 
-Tested already: a density ratio of 10, carried by a uniform flow (the velocity stays uniform to
+Only once the limits above are dealt with. Tested already: a density ratio of 10, carried by a uniform flow (the velocity stays uniform to
 round-off) and at rest under gravity. Still needed: a phase equation after the momentum (and its
 support in `INS_IMEX`), the full stress ∇·(μ(∇u + ∇uᵀ)) with variable μ, surface tension as a
-source, a limiter or filter that keeps ρ positive at sharp interfaces, and a preconditioner for
-large density ratios.
+source, and a limiter or filter that keeps ρ positive at sharp interfaces.
 
 ## Tests
 
-    julia --project=. test/incompressible/runtests_standalone.jl [operators order advection bc density box3d cavity]
+    julia --project=. test/incompressible/runtests_standalone.jl [group ...]
 
 They also run under `mpiexec`.

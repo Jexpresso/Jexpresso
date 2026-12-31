@@ -3,14 +3,16 @@
 
      julia --project=. test/incompressible/runtests_standalone.jl [group ...]
 
- Groups: operators, order, advection, bc, density, box3d, cavity (default: all). They also
+ Groups: operators, pressure, order, advection, bc, density, scalar, slip, filter, box3d, cavity (default: all). They also
  run under mpiexec, with the same tolerances.
 ==============================================================================#
 include("setup_case.jl")
 include("ghia.jl")
 using Test
 
-const GROUPS = isempty(ARGS) ? ["operators", "order", "advection", "bc", "density", "box3d", "cavity"] : copy(ARGS)
+const ALL_GROUPS = ["operators", "pressure", "order", "advection", "bc", "density", "scalar", "slip", "filter", "box3d", "cavity"]
+const GROUPS = isempty(ARGS) ? ALL_GROUPS : copy(ARGS)
+issubset(GROUPS, ALL_GROUPS) || error("unknown test group in $GROUPS; choose from $ALL_GROUPS")
 on(g) = g in GROUPS
 say(args...) = RANK == 0 && (println("  ", args...); flush(stdout))
 sci(x) = @sprintf("%.2e", x)
@@ -77,6 +79,37 @@ if on("operators")
         @test J.ins_dot(di, Eb, s.one) ≈ J.ins_dot(di, b, s.one) rtol = 1e-12
         one_ = reshape(copy(s.onep), :, 1); J.ins_corner_fill!(one_, s.cm)
         @test one_ ≈ ones(g.npoin, 1)
+    end
+end
+
+if on("pressure")
+    # a rough right-hand side; the density jumps across a circle (sphere)
+    @testset "pressure solve, multilevel against Jacobi" begin
+        function solve_p(p, ratio)
+            s = p.ins; g = s.g; X = p.mesh.coords
+            mid = [(J.ins_max(g.inner, maximum(X[c, :])) - J.ins_max(g.inner, -minimum(X[c, :])))/2 for c = 1:g.nd]
+            L = 2*(J.ins_max(g.inner, maximum(X[1, :])) - mid[1])
+            r(ip) = sqrt(sum(abs2, X[c, ip] - mid[c] for c = 1:g.nd))/L
+            s.ρinv .= [1/(1 + (ratio-1)*(1 - tanh((r(ip) - 0.25)/0.03))/2) for ip = 1:g.npoin]
+            s.Kρ .= J.ins_stiffness_diag(s.ρinv, g)
+            for c = 1:g.nd, ip = 1:g.npoin
+                s.V[ip, c] = sum(sin(20*(X[d, ip] - mid[d])/L + c + d) for d = 1:g.nd)
+            end
+            J.ins_project_bc!(s.V, s.bc); J.ins_divergence!(s.dv, s.V, g, s.w)
+            fill!(s.φ, 0.0)
+            J.ins_poisson!(s, s.φ, 1.0)
+            x = s.φ[:, 1]; J.ins_fix_constant!(x, s)
+            return x, s.cgp.iters
+        end
+        for (case, over) in (("lidCavity2d", (nop = 6,)), ("channel2d", (nop = 4,)),
+                             ("abc3d", (nop = 4, gmsh_filename = "./meshes/gmsh_grids/hexa_TFI_10x1x10.msh"))), ratio in (1, 1000)
+            a = map((:jacobi, :multilevel)) do pc
+                Base.invokelatest(solve_p, setup_case(case; incomp_precond = pc, incomp_rtol_p = 1e-10, over...)[2], ratio)
+            end
+            x, n = first.(a), last.(a)
+            say(case, ", density ratio ", ratio, ": ", n[1], " iterations with Jacobi, ", n[2], " multilevel")
+            @test n[2] < 40 && maximum(abs, x[1] - x[2]) < 1e-6*maximum(abs, x[1])
+        end
     end
 end
 
@@ -176,6 +209,84 @@ if on("density")
             @test umax < 1e-3 && ep < 1e-2
         end
         _loaded[] = ""
+    end
+end
+
+if on("scalar")
+    # an equation after the momentum: temperature
+    @testset "natural convection, Ra = 1e4" begin
+        q, pr, p = run_incomp("heatedCavity2d"; tend = 60.0)
+        s = p.ins; g = s.g
+        Nu = 1 + J.ins_dot(g.inner, q[:, 2] .* q[:, 4], g.M)/p.inputs[:μ][4]
+        T = [J.ins_max(g.inner, maximum(q[:, 4])), J.ins_max(g.inner, -minimum(q[:, 4]))]
+        say("Nusselt number ", round(Nu; digits = 4), " (de Vahl Davis: 2.243)")
+        @test abs(Nu - 2.243) < 0.01
+        @test T[1] < 1 + 1e-6 && T[2] < 1e-6
+        # both kinds of integrator agree
+        a = [run_incomp("heatedCavity2d"; tend = 1.0, over...)[1] for over in
+             ((ode_solver = BDF2, Δt = 0.02), (ode_solver = BDF2, Δt = 0.01), (ode_solver = CNAB2, Δt = 0.01), (ode_solver = J.SSPRK33(), Δt = 0.002))]
+        d = [J.ins_max(g.inner, maximum(abs, a[k][:, 2:4] - a[4][:, 2:4])) for k = 1:3]
+        say("difference from SSPRK33: BDF2 ", sci(d[1]), " -> ", sci(d[2]), ", CNAB2 ", sci(d[3]))
+        @test d[2] < 0.4d[1] && d[2] < 1e-3 && d[3] < 1e-3
+    end
+end
+
+if on("slip")
+    # ψ = sin(πx) sin(πy) in a box turned by 30°: decaying vortex, no flow through the walls and
+    # no shear stress on them
+    @testset "free slip on slanted walls" begin
+        α = π/6; R = [cos(α) -sin(α); sin(α) cos(α)]
+        function turned_mesh()
+            l = readlines(joinpath(pkgdir(J), "meshes/gmsh_grids/hexa_TFI_10x10_LID.msh"))
+            k = findfirst(==("\$Nodes"), l) + 2
+            while l[k] != "\$EndNodes"
+                n = parse(Int, split(l[k])[4])
+                for i = k+n+1:k+2n
+                    X = parse.(Float64, split(l[i]))
+                    l[i] = join([R*X[1:2]; X[3]], " ")
+                end
+                k += 2n + 1
+            end
+            path = joinpath(mktempdir(), "turned.msh")
+            write(path, join(l, "\n") * "\n")
+            return path
+        end
+        mesh = MPI.bcast(RANK == 0 ? turned_mesh() : "", 0, MPI.COMM_WORLD)
+        ν = 0.02
+        function exact(X, t)
+            x, y = R'*X; F = exp(-2ν*π^2*t)
+            v = R*[sin(π*x)*cos(π*y), -cos(π*x)*sin(π*y)]*F
+            return v[1], v[2], (cos(2π*x) + cos(2π*y))*F^2/4
+        end
+        for (alg, nop, dt) in ((BDF2, 6, 0.0025), (J.SSPRK33(), 4, 0.001))
+            over = (gmsh_filename = mesh, nop = nop, Δt = dt, tend = 0.25, μ = [0.0, ν, ν], ode_solver = alg)
+            setup_case("lidCavity2d"; over...)
+            @eval J function user_bc_dirichlet!(q, coords, t::AbstractFloat, tag::String, qbdy::AbstractArray, nx, ny, qe, ::TOTAL)
+                qn = q[2]*nx + q[3]*ny
+                qbdy[2] = q[2] - qn*nx; qbdy[3] = q[3] - qn*ny
+            end
+            i, p, u = setup_case("lidCavity2d"; over...)
+            X = p.mesh.coords; n = p.mesh.npoin
+            for ip = 1:n
+                u[n+ip], u[2n+ip], _ = exact(X[1:2, ip], 0.0)
+                p.qp.qe[ip, 2:4] .= exact(X[1:2, ip], 0.25)
+            end
+            e = errors(Base.invokelatest(integrate, i, p, u)...)
+            say("slanted slip ", name(alg), ": eu ", sci(e[1]), " ep ", sci(e[2]))
+            @test e[1] < 1e-4 && e[2] < 1e-3
+            _loaded[] = ""
+        end
+    end
+end
+
+if on("filter")
+    @testset "filter" begin
+        d = map((false, true)) do lf
+            q, pr, p = run_incomp("lidCavity2d"; tend = 1.0, Δt = 0.01, lfilter = lf, mu_x = 0.1, mu_y = 0.1)
+            J.ins_diagnostics(p.ins, p, q[:, 2:3] ./ q[:, 1], 1.0)[1:2]
+        end
+        say("cavity without and with filter: |div u| ", sci(d[1][2]), " ", sci(d[2][2]), ", KE ", sci(d[1][1]), " ", sci(d[2][1]))
+        @test d[2][2] < 1.5d[1][2] && d[1][1] != d[2][1]
     end
 end
 

@@ -348,6 +348,7 @@ include(joinpath( "kernel", "solvers", "TimeIntegrators.jl"))
 include(joinpath( "kernel", "solvers", "incompressible", "operators.jl"))
 include(joinpath( "kernel", "solvers", "incompressible", "boundary.jl"))
 include(joinpath( "kernel", "solvers", "incompressible", "corner_modes.jl"))
+include(joinpath( "kernel", "solvers", "incompressible", "multilevel.jl"))
 include(joinpath( "kernel", "solvers", "incompressible", "projection.jl"))
 include(joinpath( "kernel", "solvers", "incompressible", "integrator.jl"))
 

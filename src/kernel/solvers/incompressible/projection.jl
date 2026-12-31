@@ -42,6 +42,8 @@ mutable struct InsSolver
     onepnorm2::Float64
     cgu::InsCG
     cgp::InsCG
+    cgs::InsCG                  # equations after the momentum (INS_IMEX)
+    ml::Union{Nothing,InsMultilevel}    # preconditioner of the pressure solve; nothing: Jacobi
     hmin::Vector{Float64}
     flux_warned::Bool
 end
@@ -81,6 +83,8 @@ function build_ins_solver(params, inputs)
                      one, onep, ins_dot(g.inner, onep, onep),
                      InsCG(np, nd, mi, Float64(inputs[:incomp_rtol_u])),
                      InsCG(np, 1,  mi, Float64(inputs[:incomp_rtol_p])),
+                     InsCG(np, 1,  mi, Float64(inputs[:incomp_rtol_u])),
+                     inputs[:incomp_precond] === :multilevel ? build_ins_multilevel(g, bc, mesh) : nothing,
                      ins_node_spacing(g, mesh.coords), false)
 end
 
@@ -138,7 +142,16 @@ function ins_poisson!(s::InsSolver, x, scale::Float64)
     dinv = @. ifelse(s.onep > 0, 1/s.Kρ, 0.0)
     @views @. s.cgp.z[:, 1] = sqrt(g.M*s.Kρ/s.ρinv)
     floor_ = 1e-14*scale*ins_norm(di, s.cgp.z)
-    ins_pcg!(x, s.cgp, A!, project!, dinv, di; bnorm = bn, atol = floor_)
+    if s.ml === nothing
+        ins_pcg!(x, s.cgp, A!, project!, dinv, di; bnorm = bn, atol = floor_)
+    else
+        # inside the preconditioner only the outlets are imposed; the mean is removed by CG
+        K!(Y, X) = (A!(Y, X); s.bc.has_p && (@views Y[s.bc.pnode, 1] .= 0.0); Y)
+        s.bc.has_p && (dinv[s.bc.pnode] .= 0.0)
+        ins_update_multilevel!(s.ml, K!, dinv, s.ρinv, g)
+        prec(z, r) = ins_multilevel!(z, r, s.ml, K!, dinv, s.onep, g)
+        ins_pcg!(x, s.cgp, A!, project!, prec, di; bnorm = bn, atol = floor_)
+    end
     s.cm.any && ins_corner_fill!(x, s.cm)
     return x
 end
@@ -229,7 +242,7 @@ function ins_before_output!(u, params, t)
     s = params.ins
     g, di, nd = s.g, s.g.inner, s.g.nd
     n = max(s.cgp.nsolve, 1); nu = max(s.cgu.nsolve, 1)
-    ip_, iu_, nf = s.cgp.total/n, s.cgu.total/nu, s.cgp.nfail + s.cgu.nfail
+    ip_, iu_, nf = s.cgp.total/n, s.cgu.total/nu, s.cgp.nfail + s.cgu.nfail + s.cgs.nfail
     if s.own_p
         for c = 1:nd, ip = 1:g.npoin
             s.U[ip, c] = u[c*g.npoin + ip]*s.ρinv[ip]
@@ -281,12 +294,14 @@ function check_incompressible_inputs(inputs, params, comm)
     for k in (:ladapt, :lamr, :lrestart, :lrestart_vtk, :lrestart_amr, :lmoist)
         get(inputs, k, false) == true && bad(":$k is not supported.")
     end
+    inputs[:energy_equation] == "energy" &&
+        bad(":energy_equation => \"energy\" adds compressible viscous heating to the equation after the momentum; remove it.")
+    inputs[:incomp_precond] in (:multilevel, :jacobi) || bad(":incomp_precond must be :multilevel or :jacobi.")
     nd == 1 && MPI.Comm_size(comm) > 1 && bad("1D meshes are serial; run on one rank.")
     params.neqs >= nd+1 ||
         bad("the state must start with the density and $nd momentum components; the case declares $(params.neqs) variables.")
     all(>(0), @view params.qp.qn[1:params.mesh.npoin_linear, 1]) || bad("the initial density must be positive.")
     if inputs[:ode_solver] isa INS_IMEX
-        params.neqs == nd+1 || bad("INS_IMEX handles the density and the momentum only; use an explicit integrator.")
         (!inputs[:lvisc] || params.VT isa AV) || bad("INS_IMEX needs :visc_model => AV().")
     end
     return nothing

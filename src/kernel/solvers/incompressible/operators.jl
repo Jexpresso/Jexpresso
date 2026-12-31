@@ -271,15 +271,18 @@ end
 InsCG(np, nc, maxiter, rtol) = InsCG(zeros(np, nc), zeros(np, nc), zeros(np, nc), zeros(np, nc),
                                      maxiter, rtol, 0, 0, 0, 0)
 
+ins_precondition!(z, dinv::Vector{Float64}, r) = (@. z = dinv*r; z)
+ins_precondition!(z, prec, r) = prec(z, r)
+
 """
-    ins_pcg!(x, cg, A!, project!, dinv, di; bnorm, atol)
+    ins_pcg!(x, cg, A!, project!, prec, di; bnorm, atol)
 
 Solve `A x = b` on the subspace selected by the symmetric projector `project!`,
 starting from `x`. On entry `cg.r = b - A x`; `bnorm` is the norm of b that the
-relative tolerance refers to. `dinv` is the inverse diagonal of A, (npoin) or
-(npoin, ncomp).
+relative tolerance refers to. `prec` is the preconditioner: the inverse diagonal of A,
+or a function `prec(z, r)`.
 """
-function ins_pcg!(x, cg::InsCG, A!, project!, dinv, di::DistributedInner;
+function ins_pcg!(x, cg::InsCG, A!, project!, prec, di::DistributedInner;
                   bnorm::Float64, atol::Float64)
     r, z, p, Ap = cg.r, cg.z, cg.p, cg.Ap
     tol = max(cg.rtol * bnorm, atol)
@@ -292,7 +295,7 @@ function ins_pcg!(x, cg::InsCG, A!, project!, dinv, di::DistributedInner;
     ρold = 1.0
     while res > tol && it < cg.maxiter
         it += 1
-        @. z = dinv * r
+        ins_precondition!(z, prec, r)
         project!(z)
         ρ = ins_dot(di, r, z)
         β = it == 1 ? 0.0 : ρ/ρold

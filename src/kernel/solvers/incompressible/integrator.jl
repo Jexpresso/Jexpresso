@@ -14,7 +14,8 @@
  (rotational incremental pressure correction: Guermond, Minev & Shen, CMAME 195, 2006).
  Coefficients are those of a variable step, since the integrator shortens steps to land on
  output times. The first step is backward Euler,
- and so is one more than twice as long as the step before it. μ comes from :μ, one value for all momentum components.
+ and so is one more than twice as long as the step before it. μ comes from :μ, one value for
+ all momentum components and one for each equation after them.
 =============================================================================#
 
 struct INS_IMEX <: _ODEC.OrdinaryDiffEqAlgorithm
@@ -104,6 +105,43 @@ end
 
 ins_viscosity(params) = params.inputs[:lvisc] == true ? Float64(params.visc_coeff[2]) : 0.0
 
+"""
+Equations after the momentum: their implicit diffusion ∇·(μ∇c) with c = q/ρ and one μ per
+equation. On entry `u` holds the explicit part, on return the new state.
+"""
+function _ins_scalar_step!(u, un, ieq, ρ, cm, θ, params, s::InsSolver, tnew)
+    μ = params.inputs[:lvisc] == true ? Float64(params.visc_coeff[ieq]) : 0.0
+    g, w, di, np, M = s.g, s.w, s.g.inner, s.g.npoin, s.g.M
+    k = (ieq-1)*np
+    cg, x, B = s.cgs, s.φ, s.pf
+    fixed = @view s.bc.fixed[:, ieq-1]
+    coef = fill!(s.dv, μ)
+    @inbounds for ip = 1:np
+        cg.r[ip, 1] = cm*M[ip]*u[k + ip]
+        x[ip, 1] = M[ip] > 0 ? un[k + ip]/un[ip] : 0.0
+    end
+    if θ < 1 && μ > 0
+        ins_stiffness!(cg.Ap, x, coef, g, w)
+        @. cg.r -= (1-θ)*cg.Ap
+    end
+    fill!(coef, θ*μ)
+    q = params.uaux
+    for m = 1:params.neqs
+        @views q[:, m] .= u[(m-1)*np+1:m*np]
+    end
+    ins_bc_values!(B, s.bc, params.bc_cons, q, ρ, tnew, params, g, ieq:ieq)
+    @views x[fixed, 1] .= B[fixed, 1]
+    bn = ins_norm(di, cg.r)
+    helmholtz!(Y, X) = (ins_stiffness!(Y, X, coef, g, w); @. Y += cm*ρ*M*X; Y)
+    helmholtz!(cg.Ap, x)
+    @. cg.r -= cg.Ap
+    dK   = ins_stiffness_diag(coef, g)
+    dinv = @. ifelse(M > 0, 1/(cm*ρ*M + dK), 0.0)
+    ins_pcg!(x, cg, helmholtz!, X -> (@views X[fixed, 1] .= 0.0; X), dinv, di; bnorm = bn, atol = 1e-300)
+    @views @. u[k+1:k+np] = ρ*x[:, 1]
+    return nothing
+end
+
 function _ins_imex_step!(u, un, cache, params, s::InsSolver, t, dt)
     g, w, di, nd = s.g, s.w, s.g.inner, s.g.nd
     np, M = g.npoin, g.M
@@ -120,6 +158,9 @@ function _ins_imex_step!(u, un, cache, params, s::InsSolver, t, dt)
     end
     ρ = @view u[1:np]
     ins_update_density!(s, ρ)
+    for ieq = nd+2:params.neqs
+        _ins_scalar_step!(u, un, ieq, ρ, a/dt, θ, params, s, t + dt)
+    end
 
     #--- 1. momentum ---
     U, Us, b = s.U, s.V, s.cgu.r
@@ -155,6 +196,19 @@ function _ins_imex_step!(u, un, cache, params, s::InsSolver, t, dt)
     dK   = ins_stiffness_diag(coef, g)
     dinv = @. ifelse(M > 0, 1/(cm*ρ*M + dK), 0.0)
     ins_pcg!(Us, s.cgu, helmholtz!, X -> ins_project_bc!(X, s.bc), dinv, di; bnorm = bn, atol = 1e-300)
+    if params.inputs[:lfilter] == true
+        # Here and not after the step: the pressure correction removes the divergence it makes.
+        @inbounds for c = 1:nd, ip = 1:np
+            u[c*np + ip] = ρ[ip]*Us[ip, c]
+        end
+        filter_step!(u, params, t + dt)
+        ins_update_density!(s, ρ)
+        @inbounds for c = 1:nd, ip = 1:np
+            Us[ip, c] = u[c*np + ip]*s.ρinv[ip]
+        end
+        ins_project_bc!(Us, s.bc)
+        @. Us += s.B
+    end
     ins_check_flux!(s, Us, t + dt)
 
     #--- 2. pressure: in units of φ dt/a, so that the operator is the one of ins_poisson! ---

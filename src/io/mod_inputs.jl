@@ -82,6 +82,7 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if inputs[:lincompressible]
         get!(inputs, :incomp_rtol_p, 1.0e-8)         # relative tolerance, pressure solve
         get!(inputs, :incomp_rtol_u, 1.0e-10)        # relative tolerance, implicit viscosity (INS_IMEX)
+        get!(inputs, :incomp_precond, :multilevel)   # of the pressure solve; or :jacobi
         get!(inputs, :incomp_maxiter, 5000)          # CG iterations per solve
     end
 

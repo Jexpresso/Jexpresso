@@ -795,7 +795,8 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
     cb_restart = DiscreteCallback(restart_condition, do_restart!)
     # Modal filter (:lfilter): once per completed time step on integrator.u
     # (see filter_step!). Not saved, so it does not grow the solution.
-    lfilter   = inputs[:lfilter] == true
+    # INS_IMEX filters inside its step, before the pressure correction.
+    lfilter   = inputs[:lfilter] == true && !(inputs[:ode_solver] isa INS_IMEX)
     cb_filter = DiscreteCallback((u, t, integrator) -> true,
                                  integrator -> filter_step!(integrator.u, integrator.p, integrator.t);
                                  save_positions = (false, false))

@@ -6,9 +6,12 @@
  test/CI-ref/. Adding a test to this suite means adding one line to
  test/ci_cases.jl — this file never changes.
 
- Run the whole suite locally with
+ Run the whole suite locally, with the same Julia flags as CI, with
 
-     julia --project=. -e 'using Pkg; Pkg.test()'
+     julia --project=. -e '
+         using Pkg
+         Pkg.test(; coverage=false,
+                    julia_args=["--check-bounds=auto", "--depwarn=no"])'
 
  or a single case with
 

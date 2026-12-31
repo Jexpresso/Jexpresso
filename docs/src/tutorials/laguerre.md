@@ -12,16 +12,36 @@ boundary.
 attach one semi-infinite element to that end of the interval.
 
 **2D.** Tag the boundary edges to extend with the physical name `"Laguerre"`
-in the gmsh file. One semi-infinite element is built on each of them.
+in the gmsh file. One semi-infinite element is built on each of them (see
+[Geometry](#Geometry-of-the-layer-(2D)) below).
 
 | Key | Default | Meaning |
 |---|---|---|
 | `:nop_laguerre` | 18 | polynomial order in the semi-infinite direction (`ngr = nop_laguerre + 1` nodes) |
 | `:laguerre_beta` | 1.0 | scaling β of the Laguerre functions |
-| `:xfac_laguerre`, `:yfac_laguerre` | 1.0 | stretching of the layer in x and y (1D uses `:yfac_laguerre`) |
+| `:xfac_laguerre`, `:yfac_laguerre` | 1.0 | stretching of the layer: x and y components of the column direction (1D uses `:yfac_laguerre`) |
 | `:lperiodic_laguerre` | false | the layer is periodic where the finite domain is |
 | `:llaguerre_bc` | false | impose `:laguerre_tag` on the far end of the layer |
 | `:laguerre_tag` | `"none"` | the boundary tag `user_bc_dirichlet!` receives there |
+
+## Geometry of the layer (2D)
+
+The tagged edges may form one straight face of any orientation (right, left,
+top, bottom or oblique), with edges of any lengths (graded meshes). Every
+node of the face carries a straight column of layer nodes,
+
+``x_j = x_b + \xi_j\,(n_x\,f_x,\; n_y\,f_y),\qquad j = 2, \dots, ngr,``
+
+with ``\xi_j`` the Gauss–Laguerre–Radau nodes, ``n`` the outward unit normal
+of the face and ``f_x, f_y`` = `:xfac_laguerre`, `:yfac_laguerre`. Only the
+component along the normal matters on an axis-aligned face (e.g. a top layer
+ignores `:xfac_laguerre`); set ``f_x = f_y`` for columns normal to an oblique
+face. The metric terms of the layer are computed from these node coordinates,
+and its global node ids from the global ids of the face nodes, so the layer
+behaves the same on any face and under MPI.
+
+Not yet supported: several Laguerre faces meeting at a corner (the mesh
+builder stops with an error naming the node), and curved faces.
 
 ## Boundary conditions on the layer
 
@@ -110,7 +130,10 @@ global mass) in both storage modes. `problems/Helmholtz/case1_laguerre` solves
 it with ``u = \sin(x/2)e^{-x/2}\cos y`` and r = 10 and imposes the exact
 solution on the finite boundaries; `:xfac_laguerre => 1.0` makes the layer
 reach x ≈ 51, where u has decayed (with 0.25 it stops at x ≈ 17 and the
-error is ``2\times10^{-4}``).
+error is ``2\times10^{-4}``). `problems/Helmholtz/case1_laguerre_oblique`
+solves the same problem rotated by 30°, with the layer on an oblique, graded
+face. The stiffness K is assembled from the full metric terms of both element
+kinds, for any element shape and layer orientation.
 
 ## Accuracy
 

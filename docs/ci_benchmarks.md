@@ -113,7 +113,10 @@ those cases predates the current HDF5 file naming and cannot be reused).
 
 ```bash
 # everything CI does
-julia --project=. -e 'using Pkg; Pkg.test()'
+julia --project=. -e '
+    using Pkg
+    Pkg.test(; coverage=false,
+               julia_args=["--check-bounds=auto", "--depwarn=no"])'
 
 # one case
 julia --project=. test/runtests.jl CompEuler/theta

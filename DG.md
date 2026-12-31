@@ -53,11 +53,12 @@ is discretization-agnostic); `surface_rhs_el!` adds the interface correction
 
 ## 3. Boundary conditions are fluxes, not node values
 
-`build_dg_faces_2D!` builds two lists and prints both:
+`build_dg_faces_2D!` builds two lists, prints both and then checks them:
 
 ```
  # build_dg_faces_2D!: 1445 interior + 0 periodic = 1445 faces
- # build_dg_faces_2D!: 110 physical boundary faces (0 periodic facets already paired above, 0 untagged => free/transmissive)
+ # build_dg_faces_2D!: 110 physical boundary faces; one-cell facets: 0 periodic in pairs, 0 periodic on 2:1 faces, 0 untagged on 2:1 faces, 0 untagged => free/transmissive
+ # build_dg_faces_2D!: census 3000/3000 element sides in exactly one row
 ```
 
 * **interior and periodic** faces have two traces and are indistinguishable at
@@ -74,13 +75,20 @@ is discretization-agnostic); `surface_rhs_el!` adds the interface correction
   textbook mirror state — no case writes the mirror twice. Components the case
   leaves at the sentinel are copied from the interior trace, i.e. left free to
   leave the domain. An **untagged** boundary facet gets no row, which is
-  `F* = F_int`: free/transmissive. The count is printed so a domain meant to
-  be closed cannot quietly be open.
+  `F* = F_int`: free/transmissive. Its count is the last number on the
+  second line, and on a domain meant to be closed it should read 0.
+* the **census** on the third line counts, for every side of every element,
+  the rows that hold it: a face pair, a boundary face, a free side or, on a
+  mesh with 2:1 faces, a mortar row. The build stops unless every count is
+  1, because a side in no row has no flux and a side in two rows gets two.
+  The second line sorts the facets that touch one element. A facet
+  `on 2:1 faces` is one of the three sides of a face between a refined and
+  an unrefined element.
 
 The CG strong path (`apply_boundary_conditions_dirichlet!`, which overwrites
 `uaux` and zeroes `RHS` at `poin_in_bdy_edge`) is a `DiscGal` no-op. Under DG
-that array carries CG point ids while `mesh.x`/`connijk` have been renumbered,
-so its writes would land on unrelated nodes.
+a boundary condition enters through the flux on the boundary faces above, so
+that path has nothing to write.
 
 ## 4. Cases
 

@@ -4631,10 +4631,12 @@ end
 # — determined GEOMETRICALLY per face (slice-coincidence test), never from
 # the reference-polytope edge order and the p4est glue order need not
 # agree, and this list depends on neither.
-# Must run inside the cached region of mod_mesh_read_gmsh! (its inputs
-# facet_cell_ids / bdy_edge_* are cache-skip-listed and do not survive a
-# cache hit; the flat-array products are cached). Serial semantics only for
-# now (parallel DG indexing is deferred).
+# On a mesh with no adaptivity it runs inside the cached region of
+# mod_mesh_read_gmsh!. Its inputs facet_cell_ids and bdy_edge_* are not
+# saved in the mesh cache, and the lists it builds are. On an adaptive mesh
+# it runs after build_dg_mortars_2D!, and such a mesh is never read from the
+# cache. It ends with a census: every element side has to be in exactly one
+# row. One rank only, because DG points are not numbered across ranks.
 #
 function build_dg_faces_2D!(mesh::St_mesh)
     ngl = mesh.ngl
@@ -4728,14 +4730,14 @@ function build_dg_faces_2D!(mesh::St_mesh)
 
     # --- interior faces: facet_cell_ids entries with two cells --------------
     # cell_face_ids position g → slice lfid. Discovered from the interior
-    # faces, where both (e, lf) are known geometrically, and then USED to
-    # place the physical boundary faces below — a boundary facet touches one
-    # element, so there is no second slice to match it against, and the
-    # coordinate route is closed under DG (poin_in_bdy_edge carries CG point
-    # ids, and mesh.x has been renumbered). The map is well defined because
-    # every element's (i,j) lattice is laid out from the same corner slot
-    # map; that is asserted below rather than assumed, since the boundary
-    # list now depends on it.
+    # faces, where both (e, lf) are known geometrically, and then used to
+    # place the one-cell facets below. A one-cell facet touches one element,
+    # so there is no second slice to match it against. The map is well
+    # defined because every element's (i,j) lattice is laid out from the same
+    # corner slot map. That is asserted below, since the boundary list
+    # depends on it. The census at the end checks each boundary-flux row
+    # against the boundary-edge table, which holds DG point ids and is built
+    # from coordinates, with no input from this map.
     conv_map = zeros(Int, 4)
     function note_conv!(e, f, lf)
         length(mesh.cell_face_ids) >= e && length(mesh.cell_face_ids[e]) == 4 || return
@@ -4916,29 +4918,52 @@ function build_dg_faces_2D!(mesh::St_mesh)
     # walled domain has no boundary term at all: the elements on the rim
     # keep the raw volume flux, mass leaves through the wall, and nothing
     # reports it.
+
+    # Slice of element e that one-cell facet f lies on, through the map from
+    # cell_face_ids position to slice. 0 when the facet cannot be placed.
+    function facet_slice(e, f)
+        (length(mesh.cell_face_ids) >= e && length(mesh.cell_face_ids[e]) == 4) || return 0
+        g = findfirst(==(f), mesh.cell_face_ids[e])
+        return g === nothing ? 0 : conv_map[g]
+    end
+
+    # Number of rows that hold each element side, for the census below. A
+    # free side is counted here, because no list holds it.
+    claimed = zeros(Int, mesh.nelem, 4)
     n_bdy = 0
-    n_per_facets = 0
-    n_untagged = 0
+    n_per_paired = 0      # periodic facets that are not on a 2:1 face
+    n_per_mortar = 0      # periodic facets on a 2:1 face
+    n_unt_mortar = 0      # untagged facets on a 2:1 face
+    n_free = 0            # untagged facets that no mortar row holds
     for f = 1:length(mesh.facet_cell_ids)
         cells = mesh.facet_cell_ids[f]
         length(cells) == 1 || continue
         e   = cells[1]
         tag = f <= length(mesh.edge_type) ? mesh.edge_type[f] : nothing
-        # Periodic edges are already rows of the interior list (periodic_pairs!);
-        # "periodicy" is the 2D synonym of "periodicz" that the bdy_edge_type
-        # remap normalizes but edge_type keeps verbatim, so match by prefix.
+        # A periodic facet is in a pair of periodic_pairs!, or it is one of
+        # the three sides of a 2:1 face on the periodic boundary and a mortar
+        # row holds it. "periodicy" is the 2D synonym of "periodicz" that the
+        # bdy_edge_type remap normalizes but edge_type keeps verbatim, so
+        # match by prefix.
         if tag !== nothing && startswith(String(tag), "periodic")
-            n_per_facets += 1
+            (Int(e), facet_slice(e, f)) in mortar_sides ? (n_per_mortar += 1) : (n_per_paired += 1)
             continue
         end
-        # An untagged boundary facet has no user routine to ask, so it gets
-        # no row and therefore no correction — which IS a boundary condition:
-        # F* = F_int, i.e. free/transmissive. Counted and printed rather than
-        # skipped in silence, because on a domain meant to be closed it is
-        # the difference between a wall and an open side, and the run would
-        # otherwise look healthy while draining.
+        # An untagged facet with one cell is a side of a 2:1 face when a
+        # mortar row holds it. Any other has no user routine to ask, so it
+        # gets no row and no flux correction. That is a boundary condition,
+        # F* = F_int, free and transmissive. It is counted and printed,
+        # because on a domain meant to be closed it is the difference between
+        # a wall and an open side, and the run would otherwise lose mass
+        # through it with no message.
         if tag === nothing
-            n_untagged += 1
+            lf = facet_slice(e, f)
+            if (Int(e), lf) in mortar_sides
+                n_unt_mortar += 1
+            else
+                n_free += 1
+                lf != 0 && (claimed[e, lf] += 1)
+            end
             continue
         end
         String(tag) == "Laguerre" &&
@@ -4954,9 +4979,72 @@ function build_dg_faces_2D!(mesh::St_mesh)
         push_bfac!(e, lf, String(tag))
         n_bdy += 1
     end
-    println(" # build_dg_faces_2D!: ", n_bdy, " physical boundary faces (",
-            n_per_facets, " periodic facets already paired above, ",
-            n_untagged, " untagged => free/transmissive)")
+
+    # --- census: every element side is in exactly one row -------------------
+    #
+    # A side in no row has no flux, and a side in two rows gets two. Neither
+    # stops a run, so the count is made here. A face pair holds both of its
+    # sides, a mortar row holds the fine or the coarse side it names, and a
+    # boundary-flux row holds its side. Free sides were counted in the loop
+    # above.
+    for i = 1:length(mesh.dg_face_eL)
+        claimed[mesh.dg_face_eL[i], mesh.dg_face_lfL[i]] += 1
+        claimed[mesh.dg_face_eR[i], mesh.dg_face_lfR[i]] += 1
+    end
+    for i = 1:length(mesh.dg_ncf_c)
+        claimed[mesh.dg_ncf_c[i], mesh.dg_ncf_lfc[i]] += 1
+    end
+    for r = 1:length(mesh.dg_ncfp_p)
+        claimed[mesh.dg_ncfp_p[r], mesh.dg_ncfp_lfp[r]] += 1
+    end
+
+    # Which slice of element e holds the point ids ips[1:ngl], in either
+    # order? The match is by exact id. 0 when no slice does.
+    function slice_of(e, ips)
+        for s = 1:4
+            fwd = true; rev = true
+            for k = 1:ngl
+                fwd &= slice_ip(e, s, k) == ips[k]
+                rev &= slice_ip(e, s, ngl - k + 1) == ips[k]
+            end
+            (fwd || rev) && return s
+        end
+        return 0
+    end
+
+    # Wall sides from the boundary-edge table, whose rows hold DG point ids.
+    # A boundary-flux row was placed through the facet map above. The table
+    # is built from vertex coordinates, so finding each flux row on one of
+    # its wall sides checks the placement by a second route.
+    wall = falses(mesh.nelem, 4)
+    for iedge_bdy = 1:length(mesh.bdy_edge_type)
+        btag = mesh.bdy_edge_type[iedge_bdy]
+        (btag === nothing || startswith(String(btag), "periodic")) && continue
+        e = mesh.bdy_edge_in_elem[iedge_bdy]
+        s = slice_of(e, @view mesh.poin_in_bdy_edge[iedge_bdy, 1:ngl])
+        s != 0 || error("build_dg_faces_2D!: boundary edge $iedge_bdy (element $e, tag $btag) matches no slice of connijk")
+        wall[e, s] = true
+    end
+    for b = 1:length(mesh.dg_bfac_e)
+        e = mesh.dg_bfac_e[b]; s = mesh.dg_bfac_lf[b]
+        wall[e, s] || error("build_dg_faces_2D!: boundary-flux row $b (element $e, slice $s, tag $(mesh.dg_bfac_tag[b])) is not on a side that the boundary-edge table lists. It would add a boundary flux to a side that is coupled some other way")
+        claimed[e, s] += 1
+    end
+
+    n_sides = 4 * Int(mesh.nelem)
+    n_bad = 0
+    for e = 1:mesh.nelem, s = 1:4
+        if claimed[e, s] != 1
+            n_bad += 1
+            n_bad <= 10 && println(" # build_dg_faces_2D!: element $e slice $s is in $(claimed[e, s]) rows")
+        end
+    end
+    println(" # build_dg_faces_2D!: ", n_bdy, " physical boundary faces; one-cell facets: ",
+            n_per_paired, " periodic in pairs, ", n_per_mortar, " periodic on 2:1 faces, ",
+            n_unt_mortar, " untagged on 2:1 faces, ", n_free, " untagged => free/transmissive")
+    println(" # build_dg_faces_2D!: census ", n_sides - n_bad, "/", n_sides,
+            " element sides in exactly one row")
+    n_bad == 0 || error("build_dg_faces_2D!: $n_bad element sides are not in exactly one row (the first ten are listed above). A side in no row has no flux and a side in two rows gets two, and the run would go on with no other message")
 end
 
 #

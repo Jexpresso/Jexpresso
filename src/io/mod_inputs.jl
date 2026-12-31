@@ -1710,6 +1710,12 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if inputs[:lpreadapt] == true
         inputs[:ladapt] = true
     end
+    # Under DG the filter must not run on a mesh with 2:1 faces. There it
+    # calls the hanging-node gather of the continuous method, which adds a
+    # fine element's face values to the coarse element's face points.
+    if inputs[:AD] == DiscGal() && inputs[:ladapt] == true && inputs[:lfilter] == true
+        error(" user_inputs.jl: :lfilter => true is not supported with :AD => DiscGal() on an adaptive mesh (:lamr, :lpreadapt or :ladapt). On a mesh with 2:1 faces the filter can run the hanging-node gather of the continuous method, which adds a fine element's face values to the coarse element's face points. Under DG that changes the solution with no message. Set :lfilter => false.")
+    end
     #------------------------------------------------------------------------
     # The following quantities stored in the inputs[] dictionary are only
     # auxiliary and are NEVER to be defined by the user

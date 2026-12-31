@@ -1775,6 +1775,13 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
     lamr_mesh       = !isnothing(adapt_flags)
     je_n2o_ele_map  = nothing
 
+    # Under DG ip2gip is the identity, so each rank numbers its own points
+    # from 1 and two ranks would give the same global number to different
+    # points. The assemblers would then treat them as copies of one point.
+    if inputs[:AD] == DiscGal() && mpi_size > 1
+        error("mod_mesh_read_gmsh!: :AD => DiscGal() runs on one MPI rank, and this run has $mpi_size. DG points are numbered within each rank, so two ranks would give the same global number to different points. Run the case on one rank.")
+    end
+
     # ─── Try the JLD2 mesh-topology cache ────────────────────────────────────
     # For plain non-adaptive runs the cache stores the entire mesh struct;
     # GmshDiscreteModel and all the connectivity / HO-node loops can be skipped.
@@ -4776,8 +4783,11 @@ function build_dg_faces_2D!(mesh::St_mesh)
         note_conv!(b, f, mlb)
     end
     println(" # build_dg_faces_2D!: cell_face_ids order → slice lfid map (1=x-min, 2=x-max, 3=y-min, 4=y-max; 0 = never observed): ", conv_map)
+    # Each position has to be seen on an interior face. A mesh one element
+    # wide in a direction has no interior face across it, so the facets on
+    # the two sides of that direction could not be placed below.
     sort(conv_map) == [1, 2, 3, 4] ||
-        println(" # build_dg_faces_2D!: WARNING — the map is not a permutation of 1:4; a physical boundary facet on an unobserved side will be refused below")
+        error("build_dg_faces_2D!: the map from cell_face_ids position to slice is $conv_map, and a 0 marks a position that no interior face showed. That happens when the mesh is one element wide in a direction. The facets on those sides cannot be placed, and DG needs at least two elements across each direction.")
 
     # Sides that a 2:1 mortar row holds, as (element, slice). On an adaptive
     # mesh build_dg_mortars_2D! has already run. A 2:1 face on a periodic

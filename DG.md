@@ -119,13 +119,21 @@ that path has nothing to write.
   repair module itself is compressible-Euler-specific (it repairs rho and p)
   and off unless `:lpositivity => true`, so it does not apply to the shallow
   water case as it stands.
-* **Mesh adaptivity.** Refused at input parsing (`:lamr`, `:ladapt`,
-  `:lpreadapt` must be false): the CG mortar projections have no meaning on
-  duplicated DOFs.
+* **`:lfilter` on an adaptive mesh.** `:lfilter => true` with `:lamr`,
+  `:ladapt` or `:lpreadapt` is refused at input parsing. On a mesh with 2:1
+  faces the filter can run the CG hanging-node gather, which adds a fine
+  element's face values to the coarse element's face points. In 2D a face
+  between a refined and an unrefined element is coupled by the mortar rows
+  that `build_dg_mortars_2D!` builds (§3).
 * **1D physical boundaries.** The 1D face list is interior (+ periodic wrap)
   only; a non-periodic 1D DG run gets no term at the two domain ends. 2D
   carries them.
+* **A 2D mesh one element wide.** `build_dg_faces_2D!` learns which facet of
+  an element is which side from the interior faces, so it needs at least two
+  elements across each direction and stops the build otherwise.
 * **3D.** No `conformity4ncf_q!(::NSD_3D, ::DiscGal)` and no 3D face list.
-* **MPI.** `ip2gip` is the identity under DG — serial semantics only.
+* **MPI.** `ip2gip` is the identity under DG, so two ranks would give the
+  same global number to different points. A 2D run on more than one rank is
+  refused when the mesh is read.
 * **Flux differencing** (`:flux_differencing`) and the **GPU** kernels dispatch on `AD` with no `DiscGal`
   method.

@@ -419,22 +419,6 @@ function build_laplace_matrix(SD::NSD_2D, ψ, dψ, ω, nelem, mesh, metrics, N, 
     return Le
 end
 
-function build_laplace_matrix_lag(SD::NSD_2D, ψ, dψ, ω, mesh, metrics, N, Q, T)
-    
-    Le = zeros((N+1),(N+1))
-    
-    for i=1:N+1
-        for j=1:N+1
-            for k=1:Q+1
-                sum = ω[k]*dψ[i,k]*dψ[j,k]
-                Le[i,j] = Le[i,j] + sum
-            end
-        end
-    end 
-    
-    return Le
-end
-
 @kernel function build_laplace_matrix_gpu!(Le, dψ, ω, Q)
     idx = @index(Global, NTuple)
     i = idx[1]
@@ -836,47 +820,61 @@ end
 end
 
 
-function DSS_laplace_Laguerre!(L, SD::NSD_2D, Lel::AbstractArray, Lel_lag::AbstractArray, ω, ω_lag, mesh, metrics, metrics_lag, N, T; llump=false)
-
-    for iel=1:mesh.nelem
-
-        for i=1:mesh.ngl
-            for j=1:mesh.ngl
-                ip = mesh.connijk[iel,i,j]
-                for k =1:mesh.ngl
-                    jp = mesh.connijk[iel,k,j]
-                    L[ip,jp] += metrics.dξdx[iel,i,k]*Lel[i,k]*ω[j]*metrics.dydη[iel,i,k]
-                end
-                
-                for l = 1:mesh.ngl
-                    jp = mesh.connijk[iel,i,l]
-                    L[ip,jp] += metrics.dηdy[iel,i,l]*Lel[j,l]*ω[i]*metrics.dxdξ[iel,i,l]
-                end
-            end
-        end 
-    end
-
-    for iel=1:mesh.nelem_semi_inf
-
-        for i=1:mesh.ngr
-            for j=1:mesh.ngl
-                ip = mesh.connijk_lag[iel,j,i]
-                for k =1:mesh.ngr
-                    jp = mesh.connijk_lag[iel,j,k]
-                    L[ip,jp] += metrics_lag.dηdx[iel,j,k]*Lel_lag[i,k]*ω[j]*metrics.dydη[iel,j,j]
-                end
-                ### this only works for a standard grid fix this in the future 
-                for l = 1:mesh.ngl
-                    jp = mesh.connijk_lag[iel,l,i]
-                    L[ip,jp] += metrics.dηdy[iel,j,l]*Lel[j,l]*ω_lag[i]*metrics_lag.dxdη[iel,l,i]
+#
+# Stiffness K_IJ = ∫ ∇φ_I·∇φ_J of a 2D mesh with a Laguerre layer, from the
+# full metric terms of both element kinds (any element shape and any
+# orientation of the layer). Spectral elements: Lagrange × Lagrange with
+# weights ω[1]; semi-infinite elements: Lagrange (ξ, along the face) ×
+# scaled Laguerre (η) with weights ω[1] × ω[2], as in their mass matrix.
+# Sparse (lsparse) or dense storage.
+#
+# Replaces DSS_laplace_Laguerre! (removed), which kept only the dξ/dx and dη/dy terms
+# and read the spectral-element metrics with Laguerre element indices: right
+# only on uniform, axis-aligned grids with the layer in +x.
+#
+function _laplace_element_triplets!(Iv, Jv, Vv, conn, nel, ψa, dψa, ωa, na, ψb, dψb, ωb, nb, met)
+    for iel = 1:nel
+        for l = 1:nb, k = 1:na
+            ξx = met.dξdx[iel,k,l]; ξy = met.dξdy[iel,k,l]
+            ηx = met.dηdx[iel,k,l]; ηy = met.dηdy[iel,k,l]
+            wJ = ωa[k]*ωb[l]*met.Je[iel,k,l]
+            for j = 1:nb, i = 1:na
+                gξ = dψa[i,k]*ψb[j,l]; gη = ψa[i,k]*dψb[j,l]
+                gxJ = gξ*ξx + gη*ηx; gyJ = gξ*ξy + gη*ηy
+                (gxJ == 0 && gyJ == 0) && continue
+                JP = conn[iel,i,j]
+                for n = 1:nb, m = 1:na
+                    gξ = dψa[m,k]*ψb[n,l]; gη = ψa[m,k]*dψb[n,l]
+                    gxI = gξ*ξx + gη*ηx; gyI = gξ*ξy + gη*ηy
+                    v = wJ*(gxI*gxJ + gyI*gyJ)
+                    v == 0 && continue
+                    push!(Iv, conn[iel,m,n]); push!(Jv, JP); push!(Vv, v)
                 end
             end
         end
     end
-
 end
 
-
+function build_laplace_laguerre(SD::NSD_2D, basis, ω, mesh, metrics, T; lsparse = true)
+    Iv = Int[]; Jv = Int[]; Vv = T[]
+    ngl, ngr = mesh.ngl, mesh.ngr
+    _laplace_element_triplets!(Iv, Jv, Vv, mesh.connijk, mesh.nelem,
+                               basis[1].ψ, basis[1].dψ, ω[1], ngl,
+                               basis[1].ψ, basis[1].dψ, ω[1], ngl, metrics[1])
+    _laplace_element_triplets!(Iv, Jv, Vv, @view(mesh.connijk_lag[:,:,:,1]), mesh.nelem_semi_inf,
+                               basis[1].ψ, basis[1].dψ, ω[1], ngl,
+                               basis[2].ψ, basis[2].dψ, ω[2], ngr, metrics[2])
+    n = Int(mesh.npoin)
+    if lsparse
+        return sparse(Iv, Jv, Vv, n, n)
+    else
+        L = zeros(T, n, n)
+        @inbounds for q in eachindex(Iv)
+            L[Iv[q], Jv[q]] += Vv[q]
+        end
+        return L
+    end
+end
 
 function DSS_rhs!(RHS, rhs_el, mesh, nelem, ngl, neqs, ::NSD_1D, ::FD)
     nothing
@@ -1058,7 +1056,10 @@ function DSS_global_normals!(nx, ny, nz, mesh, SD::NSD_1D) nothing end
 function DSS_global_normals!(nx, ny, nz, mesh, SD::NSD_2D)
    normals = zeros(Float64, mesh.npoin, 2)
 
+    # "Laguerre" edges are interfaces with the semi-infinite layer, not
+    # walls: they take no part in the averaging and keep their own normals.
     @inbounds for iedge = 1:mesh.nedges_bdy
+        mesh.bdy_edge_type[iedge] == "Laguerre" && continue
 
         poin_edge = @view mesh.poin_in_bdy_edge[iedge, :]
         for i = 1:mesh.ngl
@@ -1074,6 +1075,7 @@ function DSS_global_normals!(nx, ny, nz, mesh, SD::NSD_2D)
         assemble_mpi!(@view(normals[:,:]),pM)
     end
     @inbounds for iedge = 1:mesh.nedges_bdy
+        mesh.bdy_edge_type[iedge] == "Laguerre" && continue
 
         poin_edge = @view mesh.poin_in_bdy_edge[iedge, :]
         for i = 1:mesh.ngl
@@ -1612,6 +1614,10 @@ function matrix_wrapper_laguerre(::ContGal, SD, QT, basis, ω, mesh, metrics, N,
     # it was CPU-only here, leaving g_dss_cache undefined on GPU.
     g_dss_cache = DSS_global_mass!(SD, M, mesh.ip2gip, mesh.gip2owner, mesh.parts, mesh.npoin, mesh.gnpoin)
 
+    # Boundary normals averaged at shared nodes, as in matrix_wrapper (this
+    # setup never did it: e.g. curved walls kept per-edge normals).
+    DSS_global_normals!(metrics[1].nx, metrics[1].ny, metrics[1].nz, mesh, SD)
+
     # Boundary-flux masses: built after g_dss_cache exists, from the finite-
     # element basis, weights and edge Jacobians (basis, ω and metrics are
     # (finite, Laguerre) pairs here; boundary edges are finite-element edges).
@@ -1642,28 +1648,12 @@ function matrix_wrapper_laguerre(::ContGal, SD, QT, basis, ω, mesh, metrics, N,
     
     if lbuild_laplace_matrix
         if (backend == CPU())
-            L = KernelAbstractions.zeros(backend, TFloat, Int64(mesh.npoin), Int64(mesh.npoin))
-            Le = build_laplace_matrix_lag(SD,
-                                          basis[1].ψ,
-                                          basis[1].dψ,
-                                          ω[1],
-                                          mesh,
-                                          metrics[1],
-                                          N, Q, TFloat)
-            
-            Le_lag = build_laplace_matrix_lag(SD,
-                                              basis[2].ψ,
-                                              basis[2].dψ,
-                                              ω[2],
-                                              mesh,
-                                              metrics[2],
-                                              mesh.ngr-1,
-                                              mesh.ngr-1,
-                                              TFloat)
-            L = KernelAbstractions.zeros(backend, TFloat, Int64(mesh.npoin),Int64(mesh.npoin))
-            
             if ldss_laplace
-                DSS_laplace_Laguerre!(L, SD, Le, Le_lag, ω[1], ω[2], mesh, metrics[1], metrics[2], N, TFloat; llump=inputs[:llump])
+                if SD == NSD_2D()
+                    L = build_laplace_laguerre(SD, basis, ω, mesh, metrics, TFloat; lsparse = inputs[:lsparse])
+                else
+                    error("ldss_laplace with a Laguerre layer: only 2D is implemented")
+                end
             end
         else
             Le = KernelAbstractions.zeros(backend, TFloat, Int64(mesh.ngl), Int64(mesh.ngl))

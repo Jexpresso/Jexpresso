@@ -122,6 +122,7 @@ const CI_CASES = CICase[
     CICase(eqs = "AdvDiff", case = "1d_insulated", timeout = 10),
     CICase(eqs = "AdvDiff", case = "1d_robin", timeout = 10),
     CICase(eqs = "AdvDiff", case = "1d_radiation", timeout = 10),
+    CICase(eqs = "Helmholtz", case = "case1_laguerre_oblique", timeout = 10),
     #<< test/generate_ci_ref.jl inserts new cases above this line >>
 
     #--------------------------------------------------------------------------

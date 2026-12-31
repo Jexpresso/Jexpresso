@@ -114,54 +114,45 @@ end
 end
 
 function build_metric_terms_1D_Laguerre!(metrics, mesh::St_mesh, basis::St_Lagrange, N, Q, ξ, ω, inputs,T, MT::COVAR, SD::NSD_1D; backend = CPU())
-    
+    #
+    # The layer is x = x_base + s*ξ with s = ±:yfac_laguerre (mesh.jl), so
+    # dx/dξ = (x_last - x_base)/ξ_last: its sign says on which side of the
+    # domain the element is (it used to be guessed from x > 0.1). Je = |dx/dξ|.
+    #
+    ξlast = T(ξ[end])
     if (backend == CPU())
-        dψ = basis.dψ
-        @inbounds for iel = 1:mesh.nelem_semi_inf  # PERF: Added @inbounds
-            for i = 1:mesh.ngr
-                ip = mesh.connijk_lag[iel,i,1]
-                xij = mesh.coords[1,ip]
-
-                for k = 1:mesh.ngr
-                    metrics.dxdξ[iel, k,1]  += dψ[i,k] * (xij) * inputs[:yfac_laguerre]
-                    metrics.Je[iel, k, 1]   = inputs[:yfac_laguerre]#abs(metrics.dxdξ[iel, k, 1])
-                    if (xij > 0.1)
-                        metrics.dξdx[iel, k, 1] = T(1.0)/metrics.Je[iel, k, 1]  # FIXED: use type parameter T
-                    else
-                        metrics.dξdx[iel, k, 1] = -T(1.0)/metrics.Je[iel, k, 1]  # FIXED: use type parameter T
-                    end
-                end
+        @inbounds for iel = 1:mesh.nelem_semi_inf
+            x1 = mesh.coords[1, mesh.connijk_lag[iel,1,1]]
+            xn = mesh.coords[1, mesh.connijk_lag[iel,mesh.ngr,1]]
+            dxdξ = (xn - x1)/ξlast
+            for k = 1:mesh.ngr
+                metrics.dxdξ[iel, k, 1] = dxdξ
+                metrics.Je[iel, k, 1]   = abs(dxdξ)
+                metrics.dξdx[iel, k, 1] = T(1.0)/dxdξ
             end
         end
     else
         x = KernelAbstractions.allocate(backend, TFloat, Int64(mesh.npoin))
         connijk_lag = KernelAbstractions.allocate(backend, TInt, Int64(mesh.nelem_semi_inf),Int64(mesh.ngr))
-        KernelAbstractions.copyto!(backend, x, @view(mesh.coords[1,:]))
+        # a row of coords is strided: copy it out (a view cannot be copied to a device)
+        KernelAbstractions.copyto!(backend, x, mesh.coords[1,:])
         KernelAbstractions.copyto!(backend, connijk_lag, mesh.connijk_lag)
         k = build_1D_gpu_metrics_laguerre!(backend,(Int64(mesh.ngr)))
-        k(metrics.dxdξ, metrics.Je, metrics.dξdx, basis.ψ, basis.dψ, x, connijk_lag, TFloat(inputs[:yfac_laguerre]), Q; ndrange = (mesh.nelem_semi_inf*(mesh.ngr)), workgroupsize = (mesh.ngr))
+        k(metrics.dxdξ, metrics.Je, metrics.dξdx, x, connijk_lag, ξlast, mesh.ngr; ndrange = (mesh.nelem_semi_inf*(mesh.ngr)), workgroupsize = (mesh.ngr))
     end
 
     return metrics
 end
 
-@kernel function build_1D_gpu_metrics_laguerre!(dxdξ, Je, dξdx, ψ, dψ, x, connijk_lag, yfac_laguerre, Q)
+@kernel function build_1D_gpu_metrics_laguerre!(dxdξ, Je, dξdx, x, connijk_lag, ξlast, ngr)
 
     ie = @index(Group, Linear)
-    i = @index(Local, Linear)
+    k = @index(Local, Linear)
     T = eltype(x)
-    ip = connijk_lag[ie,i,1]
-    xij = x[ip]
-    for k=1:Q+1
-        dxdξ[ie, k, 1] += dψ[i,k] * xij * yfac_laguerre
-        Je[ie, k, 1] = yfac_laguerre
-        if (xij > T(0.1))
-            dξdx[ie, k, 1] = T(1.0)/Je[ie, k, 1]
-        else
-            dξdx[ie, k, 1] = -T(1.0)/Je[ie, k, 1]
-        end
-    end
-
+    d = (x[connijk_lag[ie,ngr]] - x[connijk_lag[ie,1]])/ξlast
+    dxdξ[ie, k, 1] = d
+    Je[ie, k, 1]   = abs(d)
+    dξdx[ie, k, 1] = T(1.0)/d
 end
 
 function build_metric_terms!(metrics, mesh::St_mesh, basis::St_Lagrange, N, Q, ξ, ω, T, MT::COVAR, SD::NSD_1D; backend = CPU())
@@ -971,63 +962,52 @@ end
 end
 
 function build_metric_terms!(metrics, mesh::St_mesh, basis::St_Lagrange, basisGR::St_Lagrange ,N, Q, NGR, QGR, ξ, ω1, ω2, T, MT::COVAR, SD::NSD_2D; backend = CPU())
-    
-    ψ  = basis.ψ
+    #
+    # Semi-infinite elements: x(ξ,η) = x_b(ξ) + η d(ξ), straight columns
+    # (laguerre_layer.jl), η the Gauss-Laguerre-Radau coordinate. Then
+    #   dx/dξ at (k,l) = Σ_i dψ_i(ξ_k) x(i,l)      (Lagrange, along row l)
+    #   dx/dη at (k,l) = (x(k,ngr) - x(k,1))/η_ngr  (column k)
+    # from the node coordinates, for any orientation of the face. (It used to
+    # be dx/dη = :xfac_laguerre, dy/dη = :yfac_laguerre everywhere, right
+    # only if the factor of the other direction was 0 and ξ ran along x or y.)
+    #
     dψ = basis.dψ
-    ψ1  = basisGR.ψ
-    dψ1 = basisGR.dψ
-    if ("Laguerre" in mesh.bdy_edge_type)
+    if ("Laguerre" in mesh.bdy_edge_type) && mesh.nelem_semi_inf > 0
+        ηlast = T(basis_structs_ξ_ω!(LGR(), mesh.ngr-1, inputs[:laguerre_beta], CPU()).ξ[end])
         if (backend == CPU())
-            @inbounds for iel=1:mesh.nelem_semi_inf  # PERF: Added @inbounds for 4 nested loops
-                for j=1:mesh.ngr
-                    for i =1:mesh.ngl
-                        ip = mesh.connijk_lag[iel,i,j]
-                        xij = mesh.coords[1,ip]
-                        yij = mesh.coords[2,ip]
-                        for l=1:mesh.ngr
-                            for k=1:mesh.ngl
-                                if (inputs[:xfac_laguerre] == 0.0)
-                                    metrics.dxdξ[iel, k, l] += dψ[i,k]*ψ1[j,l]*xij 
-                                    metrics.dxdη[iel, k, l] +=  ψ[i,k]*inputs[:xfac_laguerre]/mesh.ngr#*dψ1[j,l]*xij
-                                    metrics.dydξ[iel, k, l] += dψ[i,k]* ψ1[j,l]*yij
-                                    metrics.dydη[iel, k, l] +=  ψ[i,k]*inputs[:yfac_laguerre]/mesh.ngr#*dψ1[j,l]*yij
-                                else
-                                    metrics.dxdξ[iel, k, l] += dψ[i,k]*ψ1[j,l]*xij
-                                    metrics.dxdη[iel, k, l] +=  ψ[i,k]*inputs[:xfac_laguerre]/mesh.ngr#*dψ1[j,l]*xij
-                                    metrics.dydξ[iel, k, l] += dψ[i,k]* ψ1[j,l]*yij
-                                    metrics.dydη[iel, k, l] +=  ψ[i,k]*inputs[:yfac_laguerre]/mesh.ngr#*dψ1[j,l]*yij
-                                end   
-                            end
-                        end
-                        #@info metrics.dxdξ[iel, k, l],metrics.dxdη[iel, k, l],metrics.dydξ[iel, k, l],metrics.dydη[iel, k, l],xij,yij
+            X = mesh.coords
+            @inbounds for iel = 1:mesh.nelem_semi_inf
+                for l = 1:mesh.ngr, k = 1:mesh.ngl
+                    dxdξ = zero(T); dydξ = zero(T)
+                    for i = 1:mesh.ngl
+                        ip = mesh.connijk_lag[iel,i,l]
+                        dxdξ += dψ[i,k]*X[1,ip]
+                        dydξ += dψ[i,k]*X[2,ip]
                     end
+                    ib = mesh.connijk_lag[iel,k,1]; ie = mesh.connijk_lag[iel,k,mesh.ngr]
+                    dxdη = (X[1,ie] - X[1,ib])/ηlast
+                    dydη = (X[2,ie] - X[2,ib])/ηlast
+                    Je = dxdξ*dydη - dydξ*dxdη
+                    metrics.dxdξ[iel, k, l] = dxdξ; metrics.dydξ[iel, k, l] = dydξ
+                    metrics.dxdη[iel, k, l] = dxdη; metrics.dydη[iel, k, l] = dydη
+                    metrics.Je[iel, k, l]   = Je
+                    metrics.dξdx[iel, k, l] =  dydη/Je
+                    metrics.dξdy[iel, k, l] = -dxdη/Je
+                    metrics.dηdx[iel, k, l] = -dydξ/Je
+                    metrics.dηdy[iel, k, l] =  dxdξ/Je
                 end
-                for l = 1:mesh.ngr
-                    for k = 1:mesh.ngl
-                        ip = mesh.connijk_lag[iel,k,l]
-                        #xij = mesh.coords[1,ip]
-                        #yij = mesh.coords[2,ip]
-                        #@info metrics.dxdξ[iel, k, l],metrics.dydη[iel, k, l], metrics.dydξ[iel, k, l],metrics.dxdη[iel, k, l]
-                        metrics.Je[iel, k, l] = metrics.dxdξ[iel, k, l]*metrics.dydη[iel, k, l] - metrics.dydξ[iel, k, l]*metrics.dxdη[iel, k, l]
-                        metrics.dξdx[iel, k, l] =  metrics.dydη[iel, k, l]/metrics.Je[iel, k, l]
-                        metrics.dξdy[iel, k, l] = -metrics.dxdη[iel, k, l]/metrics.Je[iel, k, l]
-                        metrics.dηdx[iel, k, l] = -metrics.dydξ[iel, k, l]/metrics.Je[iel, k, l]
-                        metrics.dηdy[iel, k, l] =  metrics.dxdξ[iel, k, l]/metrics.Je[iel, k, l]
-                        
-                    end
-                end
-                #show(stdout, "text/plain", metrics.Je[:,:,iel])
             end
         else
             x = KernelAbstractions.allocate(backend, TFloat, Int64(mesh.npoin))
             y = KernelAbstractions.allocate(backend, TFloat, Int64(mesh.npoin))
             connijk_lag = KernelAbstractions.allocate(backend, TInt, Int64(mesh.nelem_semi_inf),mesh.ngl,mesh.ngr)
 
-            KernelAbstractions.copyto!(backend, x, @view(mesh.coords[1,:]))
-            KernelAbstractions.copyto!(backend, y, @view(mesh.coords[2,:]))
+            # rows of coords are strided: copy them out (a view cannot be copied to a device)
+            KernelAbstractions.copyto!(backend, x, mesh.coords[1,:])
+            KernelAbstractions.copyto!(backend, y, mesh.coords[2,:])
             KernelAbstractions.copyto!(backend, connijk_lag, mesh.connijk_lag)
             k = build_2D_gpu_metrics_lag!(backend)
-            k(metrics.dxdξ, metrics.dxdη, metrics.dydξ, metrics.dydη, ψ, dψ, ψ1, dψ1, x, y, connijk_lag, mesh.ngl, mesh.ngr, TFloat(inputs[:xfac_laguerre]), TFloat(inputs[:yfac_laguerre]);
+            k(metrics.dxdξ, metrics.dxdη, metrics.dydξ, metrics.dydη, dψ, x, y, connijk_lag, mesh.ngl, mesh.ngr, ηlast;
               ndrange = (mesh.nelem_semi_inf * mesh.ngl, mesh.ngr),
               workgroupsize = (mesh.ngl, mesh.ngr))
             metrics.Je .= metrics.dxdξ.*metrics.dydη .- metrics.dydξ .* metrics.dxdη
@@ -1041,23 +1021,23 @@ function build_metric_terms!(metrics, mesh::St_mesh, basis::St_Lagrange, basisGR
     return metrics
 end
 
-@kernel function build_2D_gpu_metrics_lag!(dxdξ, dxdη, dydξ, dydη, ψ, dψ, ψ1, dψ1, x, y, connijk_lag, ngl, ngr, xfac_lag, yfac_lag)
-    s = Int32(@groupsize()[1])
+@kernel function build_2D_gpu_metrics_lag!(dxdξ, dxdη, dydξ, dydη, dψ, x, y, connijk_lag, ngl, ngr, ηlast)
     iel = @index(Group, Linear)
     il = @index(Local, NTuple)
-    i = il[1]
-    j = il[2]
-    ip = connijk_lag[iel,i,j]
-    xij = x[ip]
-    yij = y[ip]
-    for l=1:ngr
-        for k=1:ngl
-            KernelAbstractions.@atomic dxdξ[iel, k, l] += dψ[i,k]*ψ1[j,l]*xij 
-            KernelAbstractions.@atomic dxdη[iel, k, l] +=  ψ[i,k]*xfac_lag/ngr#*dψ1[j,l]*xij
-            KernelAbstractions.@atomic dydξ[iel, k, l] += dψ[i,k]* ψ1[j,l]*yij
-            KernelAbstractions.@atomic dydη[iel, k, l] +=  ψ[i,k]*yfac_lag/ngr#*dψ1[j,l]*yij
-        end   
+    k = il[1]
+    l = il[2]
+    T = eltype(x)
+    sx = zero(T); sy = zero(T)
+    for i = 1:ngl
+        ip = connijk_lag[iel,i,l]
+        sx += dψ[i,k]*x[ip]
+        sy += dψ[i,k]*y[ip]
     end
+    dxdξ[iel, k, l] = sx
+    dydξ[iel, k, l] = sy
+    ib = connijk_lag[iel,k,1]; ie = connijk_lag[iel,k,ngr]
+    dxdη[iel, k, l] = (x[ie] - x[ib])/ηlast
+    dydη[iel, k, l] = (y[ie] - y[ib])/ηlast
 end
 
 function build_metric_terms!(metrics, mesh::St_mesh, basis::St_Lagrange, basisGR::St_Lagrange,N, Q, NGR, QGR, ξ, T, MT::COVAR, SD::NSD_3D; dir="x",side ="min")

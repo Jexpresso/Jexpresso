@@ -221,7 +221,7 @@ Then build:
 julia --project=docs/ docs/make.jl
 ```
 
-It must finish without an error. The pages are in `docs/build/`; open
+It must finish without an `ERROR`; warnings are expected. The pages are in `docs/build/`; open
 `docs/build/index.html` to read them. Nothing is published from your machine.
 
 The setup step rewrites `docs/Project.toml`, which is tracked by Git: it adds
@@ -248,6 +248,7 @@ the summary tell you which case to run again on its own (section 4).
 | `ERROR: ... mesh ... does not exist` from `validate` | A deck points to a mesh that is not in the repository | Commit the mesh next to the deck; see [the test suite guide](test/CIdescription.md#if-the-case-reads-a-gmsh-mesh) |
 | `ERROR: ... is not in CI_CASES` from `validate` | There is a reference solution for a case CI never runs | Register the case, or delete its reference |
 | Package resolution or `JeGeom` errors | JeGeom is missing or at another revision | Repeat [section 1](#1-one-time-setup) |
+| `Unable to automatically determine remote for main repo` in the documentation build | Your `origin` remote is not a GitHub URL | Fix it with `git remote set-url origin <GitHub URL>` |
 | The MPI tests hang or abort | The MPI library and launcher do not match | Run `bash tools/check_mpi_setup.sh`; see [INSTALL.md §5.7](INSTALL.md#57-troubleshooting) |
 
 To check whether a failure comes from your change, run the same case on an

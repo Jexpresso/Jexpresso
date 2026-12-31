@@ -146,3 +146,82 @@ function build_laguerre_layer_2D(xb, yb, mesh, inputs, comm)
     return (; connijk_lag, x = x_new, y = y_new, ip2gip = ip2gip_new, npoin = iter,
             nelem_semi_inf = nsemi, ncol_global = length(allb))
 end
+
+"""
+    laguerre_transfer_layer_2D!(q, mesh, omesh, q_old, inputs, comm)
+
+After an AMR step, fill the layer rows of `q` (on the new mesh `mesh`) from
+the solution `q_old` on the old mesh `omesh`. The finite-element rows of `q`
+must already hold the transferred solution (the base nodes, j = 1, are
+finite-element nodes and are not touched).
+
+The layer is refined only along the face: a column keeps its Laguerre nodes
+in η, and the old and new layer elements differ only in ξ. Node j of a new
+column at base point P is therefore interpolated, with the old element's
+Lagrange basis in ξ, from node j of the old layer element whose edge contains
+P (exact for the old polynomial). The old layer elements are gathered from
+all ranks, since repartitioning can move a column to another rank.
+Collective: call it on every rank.
+"""
+function laguerre_transfer_layer_2D!(q, mesh, omesh, q_old, inputs, comm)
+    ngl, ngr = Int(mesh.ngl), Int(mesh.ngr)
+    nf = size(q, 2)
+    ξ  = Array(basis_structs_ξ_ω!(inputs[:interpolation_nodes], ngl - 1, CPU()).ξ)
+
+    # Old layer elements, packed as [x_A, y_A, x_B, y_B, values(i, j, f)]:
+    # A and B are the base nodes i = 1 and i = ngl.
+    oX = Array(omesh.coords); oc = Array(omesh.connijk_lag)
+    stride = 4 + ngl*ngr*nf
+    loc = Float64[]
+    for e = 1:Int(omesh.nelem_semi_inf)
+        a = oc[e, 1, 1, 1]; b = oc[e, ngl, 1, 1]
+        append!(loc, (oX[1,a], oX[2,a], oX[1,b], oX[2,b]))
+        for f = 1:nf, j = 1:ngr, i = 1:ngl
+            push!(loc, q_old[oc[e, i, j, 1], f])
+        end
+    end
+    allv = if MPI.Initialized() && MPI.Comm_size(comm) > 1
+        counts = MPI.Allgather(Cint[length(loc)], comm)
+        v = Vector{Float64}(undef, sum(counts))
+        MPI.Allgatherv!(loc, MPI.VBuffer(v, counts), comm)
+        v
+    else
+        loc
+    end
+    nold = length(allv) ÷ stride
+
+    X = Array(mesh.coords); c = Array(mesh.connijk_lag)
+    ℓ = zeros(ngl)
+    for e = 1:Int(mesh.nelem_semi_inf), i = 1:ngl
+        b = c[e, i, 1, 1]
+        px, py = X[1,b], X[2,b]
+        # old element whose edge contains P, and P's ξ on it
+        k = 0; ξp = 0.0
+        for o = 1:nold
+            off = (o - 1)*stride
+            ax, ay, bx, by = allv[off+1], allv[off+2], allv[off+3], allv[off+4]
+            tx, ty = bx - ax, by - ay; L2 = tx*tx + ty*ty
+            t  = ((px - ax)*tx + (py - ay)*ty)/L2
+            d2 = (px - ax - t*tx)^2 + (py - ay - t*ty)^2
+            if -1e-8 <= t <= 1 + 1e-8 && d2 <= 1e-12*L2
+                k = o; ξp = clamp(2t - 1, -1.0, 1.0); break
+            end
+        end
+        k == 0 && error("Laguerre AMR transfer: no old layer element contains the base node at ($px, $py)")
+        for m = 1:ngl                      # Lagrange basis on the LGL nodes at ξp
+            ℓ[m] = prod((ξp - ξ[n])/(ξ[m] - ξ[n]) for n = 1:ngl if n != m)
+        end
+        off = (k - 1)*stride + 4
+        for j = 2:ngr
+            ip = c[e, i, j, 1]
+            for f = 1:nf
+                s = 0.0
+                for m = 1:ngl
+                    s += ℓ[m]*allv[off + ((f - 1)*ngr + (j - 1))*ngl + m]
+                end
+                q[ip, f] = s
+            end
+        end
+    end
+    return q
+end

@@ -4,6 +4,10 @@ Jexpresso.jl is an open-source project, and contributions from the community are
 
 Jexpresso.jl and all contributions to it are licensed under the Apache License, Version 2.0 (see [LICENSE.md](LICENSE.md)). By contributing, you certify that your contributions comply with the *Developer Certificate of Origin (Version 1.1)*, which is included below.
 
+## Run the CI locally first
+
+Before you open a pull request, please run the CI checks on your own machine and make sure they pass. [RUN_CI_LOCALLY.md](RUN_CI_LOCALLY.md) explains how, step by step.
+
 ## Use of LLMs and AI tools
 
 You may use LLMs and other AI tools to prepare a PR. Since AI-assisted PRs can have different problems from those written entirely by hand, and may need a different kind of review, please state in the PR description where such tools were used.

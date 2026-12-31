@@ -496,8 +496,13 @@ CI paths cannot drift apart.
 ## Running things locally
 
 ```bash
-# whole suite (run + compare), exactly what CI does
-julia --project=. -e 'using Pkg; Pkg.test()'
+# whole suite (run + compare), with the same Julia flags as CI
+# (plain Pkg.test() adds --check-bounds=yes --depwarn=yes: slower, and it
+# precompiles every dependency again)
+julia --project=. -e '
+    using Pkg
+    Pkg.test(; coverage=false,
+               julia_args=["--check-bounds=auto", "--depwarn=no"])'
 
 # a single registered case
 julia --project=. test/runtests.jl CompEuler/theta

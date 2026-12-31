@@ -207,6 +207,7 @@ include(joinpath( "kernel", "mesh", "jegeom_model.jl"))
 include(joinpath( "kernel", "mesh", "jegeom_forest.jl"))
 
 include(joinpath( "kernel", "mesh", "mesh.jl"))
+include(joinpath( "kernel", "mesh", "laguerre_layer.jl"))
 
 include(joinpath( "kernel", "mesh", "extra_mesh_spatial_amr.jl"))
 

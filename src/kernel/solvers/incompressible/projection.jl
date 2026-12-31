@@ -37,6 +37,8 @@ mutable struct InsSolver
     dv::Vector{Float64}         # scratch, divergence
     ρinv::Vector{Float64}
     Kρ::Vector{Float64}         # diagonal of the pressure operator
+    skew::Bool
+    R::Matrix{Float64}          # scratch, correction of the advection
     one::Vector{Float64}        # 1 on the nodes that belong to an element
     onep::Vector{Float64}       # 1 on the nodes that carry a pressure unknown
     onepnorm2::Float64
@@ -69,7 +71,7 @@ function build_ins_solver(params, inputs)
     check_incompressible_inputs(inputs, params, comm)
     mesh = params.mesh
     nd   = mesh.SD isa NSD_1D ? 1 : mesh.SD isa NSD_2D ? 2 : 3
-    g    = build_ins_geometry(mesh, params.metrics, params.basis.dψ, params.ω, nd, comm)
+    g    = build_ins_geometry(mesh, params.metrics, params.basis.dψ, params.ω, nd, Int(params.neqs), comm)
     np   = g.npoin
     bc   = build_ins_bc(params.bc_cons, g, params, inputs)
     one  = Float64.(g.M .> 0)
@@ -80,6 +82,7 @@ function build_ins_solver(params, inputs)
     mi   = Int(inputs[:incomp_maxiter])
     return InsSolver(g, InsWork(g), bc, cm, false, 1/Float64(inputs[:Δt]), false, z(), z(), zeros(np, 1), zeros(np, 1),
                      zv(), zv(), zv(), zv(), zv(), z(), ρinv, ins_stiffness_diag(ρinv, g),
+                     inputs[:incomp_advection] === :skew, zeros(np, params.neqs-1),
                      one, onep, ins_dot(g.inner, onep, onep),
                      InsCG(np, nd, mi, Float64(inputs[:incomp_rtol_u])),
                      InsCG(np, 1,  mi, Float64(inputs[:incomp_rtol_p])),
@@ -180,6 +183,24 @@ function ins_check_flux!(s::InsSolver, U, t)
 end
 
 """
+    ins_skew_rhs!(RHS, q, neqs, s)
+
+Replace the advection -∇·(mφ) in the tendencies (m momentum, φ = q/ρ) by
+-1/2 [∇·(mφ) + m·∇φ] + φ/2 dρ/dt. The two are equal when ∇·m = -dρ/dt. The first form creates
+kinetic energy where the discrete ∇·u is not zero and through products of nodal values, enough
+to make a run at high Reynolds number blow up; the second creates none.
+"""
+function ins_skew_rhs!(RHS, q, neqs, s::InsSolver)
+    g = s.g
+    ins_update_density!(s, @view q[:, 1])
+    ins_skew_correction!(s.R, q, s.ρinv, neqs, g, s.w)
+    @inbounds for k = 2:neqs, ip = 1:g.npoin
+        RHS[ip, k] += s.R[ip, k-1] + 0.5*q[ip, k]*s.ρinv[ip]*RHS[ip, 1]
+    end
+    return nothing
+end
+
+"""
     ins_project_rhs!(params, time)
 
 Add the pressure force to the assembled momentum tendency `params.RHS` (not yet divided by
@@ -189,6 +210,7 @@ function ins_project_rhs!(params, time)
     s   = params.ins
     RHS = params.RHS
     q   = params.uaux
+    s.skew && ins_skew_rhs!(RHS, q, Int(params.neqs), s)
     if s.split                              # the integrator does its own projection
         params.bc_cons === nothing || apply_bc_constraints_rhs!(RHS, params.bc_cons)
         return nothing
@@ -296,6 +318,7 @@ function check_incompressible_inputs(inputs, params, comm)
     end
     inputs[:energy_equation] == "energy" &&
         bad(":energy_equation => \"energy\" adds compressible viscous heating to the equation after the momentum; remove it.")
+    inputs[:incomp_advection] in (:skew, :conservative) || bad(":incomp_advection must be :skew or :conservative.")
     inputs[:incomp_precond] in (:multilevel, :jacobi) || bad(":incomp_precond must be :multilevel or :jacobi.")
     nd == 1 && MPI.Comm_size(comm) > 1 && bad("1D meshes are serial; run on one rank.")
     params.neqs >= nd+1 ||

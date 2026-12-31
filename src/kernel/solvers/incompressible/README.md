@@ -31,16 +31,43 @@ be found before `user_flux!`, because it depends on the divergence of the fluxes
 |---|---|---|
 | any explicit one, e.g. `SSPRK33()` | one per stage | explicit: Δt limited by (node spacing)²/ν |
 | `INS_IMEX(:BDF2)` | 1 | implicit |
-| `INS_IMEX(:CNAB2)` | 1 | implicit, Crank–Nicolson |
+| `INS_IMEX(:CNAB3)` | 1 | implicit, Crank–Nicolson |
 
-`INS_IMEX(:BDF2)` is the usual choice. `:CNAB2` is slightly more accurate for smooth flows, but it
-hardly damps the oscillations of an impulsive start. The advective CFL limits Δt in all of them.
+`INS_IMEX(:BDF2)` is the usual choice. `:CNAB3` is slightly more accurate for smooth flows, but it
+hardly damps the oscillations of an impulsive start. The advective CFL limits Δt in all of them: keep
+the CFL number printed at each output below about 0.4 with `INS_IMEX`.
 
 `INS_IMEX` needs `:visc_model => AV()`.
 
-The filter (`:lfilter`) acts on the velocity before the pressure correction in `INS_IMEX`, so it
-does not add to ∇·u. With an explicit integrator it acts after the step, and the next pressure
-solve removes the divergence it leaves.
+## Advection
+
+`user_flux!` gives the conservative fluxes ρu⊗u. `rhs!` then adds the term that makes the advection
+skew-symmetric, so that it creates no kinetic energy even where ∇·u is not exactly zero. Without it
+(`:incomp_advection => :conservative`) a shear layer at Re = 1e4 blows up. The correction assumes that
+every equation is advected by the momentum in the state, as in ∇·(ρu φ).
+
+## Filter
+
+No filter is needed for stability, but it improves under-resolved flows. Give its strength as a rate:
+
+    :incomp_filter_rate => σ        # 1/time; sets :lfilter and μ = 1 - exp(-σΔt)
+
+The error depends on σ and not on Δt, whereas the same `:mu_x` is stronger at a smaller step. About
+**σ = U/h** (U velocity, h element size) is a good value. L2 errors against a fine mesh:
+
+| σh/U | shear layer, order 5 | shear layer, order 7 | σh/U | no-slip cavity, Re = 1000, order 5 |
+|---|---|---|---|---|
+| 0 | 0.219 | 0.075 | 0 | 8.9e-4 |
+| 0.1 | 0.194 | 0.065 | 0.05 | 8.9e-4 |
+| 0.4 | 0.132 | 0.047 | 0.2 | 9.2e-4 |
+| 1.2 | 0.074 | 0.033 | 0.6 | 1.03e-3 |
+| 4 (6.6 at order 7) | 0.065 | 0.028 | 2 | 1.43e-3 |
+
+Beyond σh/U = 1 the shear layer gains little and the wall-bounded flow loses. Leave the filter off when
+the flow is resolved. It is Jexpresso's Boyd-Vandeven filter on Legendre modes, which moves the values
+at the ends of the elements, the walls included; `INS_IMEX` applies it before the pressure
+correction and restores the wall values. With an explicit integrator it acts after the step, and the
+next pressure solve removes the divergence it leaves.
 
 ## Setting up a case
 
@@ -63,13 +90,14 @@ Without an outlet p has zero mean, and the prescribed velocities must have no ne
 warning otherwise).
 
 Other inputs: `:incomp_rtol_p` (1e-8), `:incomp_rtol_u` (1e-10), `:incomp_maxiter` (5000),
-`:incomp_precond` (`:multilevel`, or `:jacobi`).
+`:incomp_precond` (`:multilevel`, or `:jacobi`), `:incomp_advection` (`:skew`, or `:conservative`).
 
 ## Limits
 
 - CPU, continuous Galerkin, inexact quadrature, conforming meshes. Laguerre elements, AMR, moisture
   and restart stop the run with a message.
-- Viscosity is ∇·(μ∇u) with one constant μ. SGS models have not been tested.
+- Viscosity is ∇·(μ∇u) with a constant μ (extra equations have their own). SGS models have not been
+  tested.
 - ∇·u is zero to discretization accuracy, not to round-off.
 - The pressure solve takes 8 to 35 iterations whatever the mesh (100 to 8700 elements, density ratios
   up to 1000; the high end is for thin elements). The coarse part, one unknown per element vertex, is
@@ -77,9 +105,9 @@ Other inputs: `:incomp_rtol_p` (1e-8), `:incomp_rtol_u` (1e-10), `:incomp_maxite
 
 ## Towards multiphase flow
 
-Only once the limits above are dealt with. Tested already: a density ratio of 10, carried by a uniform flow (the velocity stays uniform to
-round-off) and at rest under gravity. Still needed: a phase equation after the momentum (and its
-support in `INS_IMEX`), the full stress ∇·(μ(∇u + ∇uᵀ)) with variable μ, surface tension as a
+Only once the limits above are dealt with. Tested already: a density ratio of 10, carried by a
+uniform flow (the velocity stays uniform to round-off) and at rest under gravity. Still needed: a
+phase equation after the momentum, the full stress ∇·(μ(∇u + ∇uᵀ)) with variable μ, surface tension as a
 source, and a limiter or filter that keeps ρ positive at sharp interfaces.
 
 ## Tests

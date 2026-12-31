@@ -3,20 +3,20 @@
 
      julia --project=. test/incompressible/runtests_standalone.jl [group ...]
 
- Groups: operators, pressure, order, advection, bc, density, scalar, slip, filter, box3d, cavity (default: all). They also
+ Groups: operators, pressure, order, advection, bc, density, scalar, slip, filter, inertial, box3d, cavity (default: all). They also
  run under mpiexec, with the same tolerances.
 ==============================================================================#
 include("setup_case.jl")
 include("ghia.jl")
 using Test
 
-const ALL_GROUPS = ["operators", "pressure", "order", "advection", "bc", "density", "scalar", "slip", "filter", "box3d", "cavity"]
+const ALL_GROUPS = ["operators", "pressure", "order", "advection", "bc", "density", "scalar", "slip", "filter", "inertial", "box3d", "cavity"]
 const GROUPS = isempty(ARGS) ? ALL_GROUPS : copy(ARGS)
 issubset(GROUPS, ALL_GROUPS) || error("unknown test group in $GROUPS; choose from $ALL_GROUPS")
 on(g) = g in GROUPS
 say(args...) = RANK == 0 && (println("  ", args...); flush(stdout))
 sci(x) = @sprintf("%.2e", x)
-const BDF2, CNAB2 = J.INS_IMEX(:BDF2), J.INS_IMEX(:CNAB2)
+const BDF2, CNAB3 = J.INS_IMEX(:BDF2), J.INS_IMEX(:CNAB3)
 name(a) = a isa J.INS_IMEX ? string(a.scheme) : "SSPRK33"
 
 err(case; over...) = (q = run_incomp(case; over...); errors(q...))
@@ -115,7 +115,7 @@ end
 
 if on("order")
     @testset "Taylor-Green, order in time" begin
-        for alg in (BDF2, CNAB2)
+        for alg in (BDF2, CNAB3)
             e = [err("taylorGreen2d"; ode_solver = alg, Δt = dt) for dt in (0.05, 0.025)]
             ou, op = log2.(e[1] ./ e[2]); say(name(alg), " order: u ", round(ou; digits = 2), ", p ", round(op; digits = 2))
             @test 1.9 < ou < 2.1 && 1.9 < op < 2.1
@@ -123,7 +123,7 @@ if on("order")
         e = err("taylorGreen2d"; Δt = 0.01); say("SSPRK33 eu ", sci(e[1]), " ep ", sci(e[2]))
         @test all(e .< 2e-8)
         # a stop that is not a multiple of Δt: one short step, then a much longer one
-        for alg in (BDF2, CNAB2)
+        for alg in (BDF2, CNAB3)
             i, p, u = setup_case("taylorGreen2d"; ode_solver = alg, Δt = 0.025)
             e = errors(Base.invokelatest(integrate, i, p, u; tstops = [0.5, 0.505])...)
             say(name(alg), " with an irregular stop: eu ", sci(e[1])); @test e[1] < 2e-5
@@ -141,7 +141,7 @@ if on("advection")
     @testset "Kovasznay flow, Re = 40" begin
         λ = 20 - sqrt(400 + 4π^2)
         kov(x, y, t) = (-0.5*exp(2λ*x), 1 - exp(λ*x)*cos(2π*y), λ/(2π)*exp(λ*x)*sin(2π*y))
-        for (alg, nop, dt, tol) in ((BDF2, 3, 0.0025, 1e-4), (CNAB2, 3, 0.0025, 1e-4), (BDF2, 5, 0.001, 5e-6), (J.SSPRK33(), 4, 0.001, 1e-5))
+        for (alg, nop, dt, tol) in ((BDF2, 3, 0.0025, 1e-4), (CNAB3, 3, 0.0025, 1e-4), (BDF2, 5, 0.001, 5e-6), (J.SSPRK33(), 4, 0.001, 1e-5))
             e = err_exact("channel2d", 2, kov; nop = nop, Δt = dt, tend = 0.05, ode_solver = alg, μ = [0.0, 0.025, 0.025])
             say("Kovasznay ", name(alg), " nop ", nop, " eu ", sci(e[1]), " ep ", sci(e[2]))
             @test e[1] < tol && e[2] < 2e-3
@@ -224,9 +224,9 @@ if on("scalar")
         @test T[1] < 1 + 1e-6 && T[2] < 1e-6
         # both kinds of integrator agree
         a = [run_incomp("heatedCavity2d"; tend = 1.0, over...)[1] for over in
-             ((ode_solver = BDF2, Δt = 0.02), (ode_solver = BDF2, Δt = 0.01), (ode_solver = CNAB2, Δt = 0.01), (ode_solver = J.SSPRK33(), Δt = 0.002))]
+             ((ode_solver = BDF2, Δt = 0.02), (ode_solver = BDF2, Δt = 0.01), (ode_solver = CNAB3, Δt = 0.01), (ode_solver = J.SSPRK33(), Δt = 0.002))]
         d = [J.ins_max(g.inner, maximum(abs, a[k][:, 2:4] - a[4][:, 2:4])) for k = 1:3]
-        say("difference from SSPRK33: BDF2 ", sci(d[1]), " -> ", sci(d[2]), ", CNAB2 ", sci(d[3]))
+        say("difference from SSPRK33: BDF2 ", sci(d[1]), " -> ", sci(d[2]), ", CNAB3 ", sci(d[3]))
         @test d[2] < 0.4d[1] && d[2] < 1e-3 && d[3] < 1e-3
     end
 end
@@ -287,6 +287,45 @@ if on("filter")
         end
         say("cavity without and with filter: |div u| ", sci(d[1][2]), " ", sci(d[2][2]), ", KE ", sci(d[1][1]), " ", sci(d[2][1]))
         @test d[2][2] < 1.5d[1][2] && d[1][1] != d[2][1]
+    end
+end
+
+if on("inertial")
+    # Hardly any viscosity: nothing hides energy created by the advection or by the time scheme.
+    @testset "advection creates no energy" begin
+        i, p, u = setup_case("taylorGreen2d"; nop = 5, lvisc = false)
+        s = p.ins; g = s.g; n = g.npoin; X = p.mesh.coords
+        for ip = 1:n                                 # not divergence-free
+            u[n+ip]  = exp(sin(X[1, ip] + 0.3) + cos(2X[2, ip]))
+            u[2n+ip] = exp(cos(X[1, ip]) + sin(X[2, ip] + 0.7))
+        end
+        function power(skew)
+            s.skew = skew; s.split = true
+            du = similar(u); J.rhs!(du, copy(u), p, 0.0); s.split = false
+            return sum(J.ins_dot(g.inner, u[c*n+1:(c+1)*n], g.M .* du[c*n+1:(c+1)*n]) for c = 1:2)
+        end
+        a, b = Base.invokelatest(power, false), Base.invokelatest(power, true)
+        say("rate of change of the energy: conservative form ", sci(a), ", skew-symmetric ", sci(b))
+        @test abs(b) < 1e-12*abs(a)
+    end
+    @testset "shear layer, Re = 1e4, under-resolved" begin
+        for (alg, σ) in ((BDF2, 0.0), (CNAB3, 0.0), (BDF2, 6.0))
+            i, p, u = setup_case("taylorGreen2d"; gmsh_filename = "./meshes/gmsh_grids/hexa_TFI_10x10_unitsquare.msh",
+                                 nop = 5, Δt = 0.005, tend = 2.4, μ = [0.0, 2e-4, 2e-4], ode_solver = alg, incomp_filter_rate = σ)
+            g = p.ins.g; n = g.npoin; X = p.mesh.coords
+            for ip = 1:n
+                x, y = X[1, ip], X[2, ip]            # [-1, 1]²
+                u[n+ip]  = y <= 0 ? tanh(15y + 7.5) : tanh(7.5 - 15y)
+                u[2n+ip] = 0.05sin(π*(x + 1))
+                p.qp.qe[ip, 2:3] .= 0
+            end
+            energy(v) = 0.5sum(J.ins_dot(g.inner, v[c*n+1:(c+1)*n].^2, g.M) for c = 1:2)/4
+            k0 = energy(u)
+            q, pr, p = Base.invokelatest(integrate, i, p, u)
+            k1 = energy(vec(q))
+            say("shear layer ", name(alg), ", filter rate ", σ, ": energy ", round(k0; digits = 5), " -> ", round(k1; digits = 5))
+            @test k1 < k0 && abs(k1 - 0.42506) < 1e-3      # 0.42506 at order 12
+        end
     end
 end
 

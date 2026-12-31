@@ -32,7 +32,7 @@ struct InsGeometry
     inner::DistributedInner
 end
 
-function build_ins_geometry(mesh, metrics, dψ, ω, nd::Int, comm)
+function build_ins_geometry(mesh, metrics, dψ, ω, nd::Int, neqs::Int, comm)
     ngl = Int(mesh.ngl); nelem = Int(mesh.nelem); npoin = Int(mesh.npoin)
     nq  = ngl^nd
     n2  = nd >= 2 ? ngl : 1
@@ -58,8 +58,8 @@ function build_ins_geometry(mesh, metrics, dψ, ω, nd::Int, comm)
     end
     Dt = Matrix{Float64}(dψ[1:ngl, 1:ngl])
 
-    # sized for a scalar and a velocity packed together, the widest exchange below
-    cache = setup_assembler(mesh.SD, zeros(npoin, nd+1), mesh.ip2gip, mesh.gip2owner)
+    # as wide as the widest exchange below
+    cache = setup_assembler(mesh.SD, zeros(npoin, max(nd+1, neqs)), mesh.ip2gip, mesh.gip2owner)
     inner = build_distributed_inner(cache, npoin, comm)
 
     M = zeros(npoin)
@@ -229,6 +229,52 @@ function ins_divergence!(dv, U, g::InsGeometry, w::InsWork)
         end
     end
     return ins_dss!(dv, g)
+end
+
+"""
+    ins_skew_correction!(R, q, ρinv, neqs, g, w)
+
+`R[:,k] = 1/2 ∫ ψ [∇·(mφ) - m·∇φ]` for the equations k+1 = 2:neqs, with m the momentum and
+φ = q/ρ. Added to a tendency that contains -∇·(mφ), it makes the advection skew-symmetric
+(see ins_skew_rhs!). Assembled.
+"""
+function ins_skew_correction!(R, q, ρinv, neqs::Int, g::InsGeometry, w::InsWork)
+    nd, n, nq = g.nd, g.ngl, g.nq
+    ue, ge, re = w.ue, w.ge, w.re
+    fill!(R, 0.0)
+    @inbounds for e = 1:g.nelem, k = 1:neqs-1
+        fill!(re, 0.0)
+        for i = 1:nq
+            ip = g.conn[i, e]
+            ue[i] = q[ip, 1+k]*ρinv[ip]
+        end
+        for r = 1:nd
+            _ins_deriv!(ge, r, g.D, ue, 1, n, n^(r-1), nq, false)
+        end
+        for d = 1:nd, i = 1:nq
+            t = 0.0
+            for r = 1:nd
+                t += g.dr[d, r, i, e]*ge[i, r]
+            end
+            re[i] -= q[g.conn[i, e], 1+d]*t
+        end
+        for d = 1:nd
+            for i = 1:nq
+                ip = g.conn[i, e]
+                ue[i] = q[ip, 1+d]*q[ip, 1+k]*ρinv[ip]
+            end
+            for r = 1:nd
+                _ins_deriv!(ge, r, g.D, ue, 1, n, n^(r-1), nq, false)
+                for i = 1:nq
+                    re[i] += g.dr[d, r, i, e]*ge[i, r]
+                end
+            end
+        end
+        for i = 1:nq
+            R[g.conn[i, e], k] += 0.5*g.wJ[i, e]*re[i]
+        end
+    end
+    return ins_dss!(R, g)
 end
 
 #-----------------------------------------------------------------------------

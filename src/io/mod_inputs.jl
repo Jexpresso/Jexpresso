@@ -82,8 +82,16 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     if inputs[:lincompressible]
         get!(inputs, :incomp_rtol_p, 1.0e-8)         # relative tolerance, pressure solve
         get!(inputs, :incomp_rtol_u, 1.0e-10)        # relative tolerance, implicit viscosity (INS_IMEX)
+        get!(inputs, :incomp_advection, :skew)       # energy-conserving form; or :conservative, as in user_flux!
         get!(inputs, :incomp_precond, :multilevel)   # of the pressure solve; or :jacobi
         get!(inputs, :incomp_maxiter, 5000)          # CG iterations per solve
+        # Filter strength as a damping rate (1/time) of the highest mode, independent of :Δt
+        if haskey(inputs, :incomp_filter_rate)
+            any(k -> get(inputs, k, 0.0) != 0, (:mu_x, :mu_y, :mu_z)) &&
+                error("Give either :incomp_filter_rate or :mu_x, :mu_y, :mu_z, not both.")
+            inputs[:lfilter] = inputs[:incomp_filter_rate] > 0
+            inputs[:mu_x] = inputs[:mu_y] = inputs[:mu_z] = 1 - exp(-inputs[:incomp_filter_rate]*inputs[:Δt])
+        end
     end
 
     if(!haskey(inputs, :lRT_from_data))

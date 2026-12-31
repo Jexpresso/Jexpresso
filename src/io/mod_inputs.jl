@@ -188,63 +188,9 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
        delete!(inputs, :lwall_model)
     end
 
-    # Default to the rank-0-read + MPI.bcast mesh path on every platform.
-    # The alternative — `GmshDiscreteModel(parts, file)` in the
-    # `lxy_partition=false` branch of `mod_mesh_read_gmsh!` — goes
-    # through GridapGmsh's "distributed" constructor, which (depending
-    # on the release) parses the .msh file on every rank: nparts × file
-    # I/O, nparts × gmsh parses, nparts × peak GMSH memory. On a laptop
-    # with a non-trivial mesh that adds minutes to pre-processing
-    # before the time-loop even starts.
-    #
-    # Originally this was macOS-only because the parallel constructor
-    # SIGBUSes on Apple Silicon + Open MPI. The serial-read + bcast
-    # path has since been the macOS default with no issues, so make it
-    # the default on Linux too. Users who need a different partition
-    # strategy can still opt out by setting `:lxy_partition => false`
-    # in their user_inputs.jl.
-    #
-    # WHAT THIS FLAG ALSO DOES, AND WHY THE DEFAULT IS STILL `true`.
-    # The `true` branch does not only choose the READ strategy above; it
-    # also imposes a COLUMNAR x-y CELL PARTITION, because
-    # _compute_xy_partition (mesh.jl) bins cells into a uniform nx × ny
-    # grid by centroid so each rank owns a rectangular block of the
-    # bounding box. That partition is what a 1D-implicit scheme (IMEX,
-    # HEVI) needs, since a vertical column has to live on one rank, and
-    # it is the only thing it is for.
-    #
-    # A uniform geometric bin only balances a UNIFORM mesh. Running the
-    # same algorithm over three meshes in this repo, max load / ideal:
-    #
-    #                                        16      32      64 ranks
-    #   ffs_step_M7        uniform h        1.19x   1.19x   1.27x
-    #   ffs_step_M7_round  unstructured     1.27x   1.31x   1.36x
-    #   shock_circle_M7    2.2 mm wall,
-    #                      77 mm far field  5.68x   6.66x   7.55x
-    #
-    # i.e. on a wall-clustered grid at 64 ranks one rank owns 1687 cells
-    # against an ideal 223 and every other rank waits for it. Any graded
-    # mesh has that problem — a boundary layer, a refined shock region,
-    # AMR — and the more graded the grid, the worse it gets. A deck on
-    # such a mesh should set `:lxy_partition => false`; CompEuler/
-    # shock_circle_M7 and CompEuler/rampCaoEtAl2021 do.
-    #
-    # It ought to be false by DEFAULT — a column partition is a
-    # column-solver choice, not a global one — and it is not, only
-    # because the flag currently carries the read strategy with it.
-    # Flipping it today would move all 123 gmsh-reading decks onto the
-    # distributed constructor, i.e. onto the nparts × parse cost and the
-    # Apple Silicon SIGBUS, and would change the answers of the decks
-    # whose DynSGS norms are partition-dependent (`:dsgs_norms =>
-    # "rank"`: MHD/smoothVortex, ShallowWater/SoliWaveIslandDSGS).
-    #
-    # The fix is to split the two concerns: keep the rank-0 read + bcast
-    # on BOTH branches and let :lxy_partition decide only the
-    # cell_to_part map — which is exactly what the CAVEAT already
-    # standing in the `false` branch of mod_mesh_read_gmsh! proposes.
-    # Once that is done this default should become false.
+    # HEVI and IMEX use horizontal bins to keep vertical columns together.
     if(!haskey(inputs, :lxy_partition))
-        inputs[:lxy_partition] = true
+        inputs[:lxy_partition] = hevi_enabled(inputs) || imex3d_enabled(inputs)
     end
 
     if(!haskey(inputs, :ifirst_wall_node_index))
@@ -495,6 +441,27 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
         inputs[:mu_z] = 0.0
     end
 
+    # Ramp horizontal damping from zero at z0 to :filter_upper_mu at z1
+    # for modes of degree ≥ :filter_upper_deg in :filter_upper_eqs.
+    if(!haskey(inputs,:lfilter_upper))
+        inputs[:lfilter_upper] = false
+    end
+    if(!haskey(inputs,:filter_upper_deg))
+        inputs[:filter_upper_deg] = 2
+    end
+    if(!haskey(inputs,:filter_upper_mu))
+        inputs[:filter_upper_mu] = 0.0
+    end
+    if(!haskey(inputs,:filter_upper_z0))
+        inputs[:filter_upper_z0] = 1.0e30
+    end
+    if(!haskey(inputs,:filter_upper_z1))
+        inputs[:filter_upper_z1] = 1.0e30
+    end
+    if(!haskey(inputs,:filter_upper_eqs))
+        inputs[:filter_upper_eqs] = 2:4
+    end
+
     if(!haskey(inputs,:lwarp))
         inputs[:lwarp] = false
     end
@@ -649,6 +616,9 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
         inputs[:radiation_time_step] = inputs[:Δt]*100
     end
 
+    # :restart_time is either a period (a Number; 0.0 = never) or a list of
+    # explicit times in the same form as :diagnostics_at_times. Both are
+    # handled by restart_times/restart_due in TimeIntegrators.jl.
     if(!haskey(inputs, :restart_time))
         inputs[:restart_time] = 0.0
     end
@@ -682,6 +652,49 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
 
     if(!haskey(inputs, :statistics_online_start))
         inputs[:statistics_online_start] = Inf
+    end
+
+    # qn profile time series (src/io/qn_profile.jl); 0 = off
+    if(!haskey(inputs, :qn_profile_interval))
+        inputs[:qn_profile_interval] = 0.0
+    end
+    if(!haskey(inputs, :qn_profile_dz))
+        inputs[:qn_profile_dz] = 100.0
+    end
+    # SAM-style GIGALES statistics (src/io/gigales_stats.jl), sampled from the qn-profile callback
+    if(!haskey(inputs, :gstat_start))
+        inputs[:gstat_start] = Inf
+    end
+    if(!haskey(inputs, :gstat_interval))
+        inputs[:gstat_interval] = 60.0
+    end
+    if(!haskey(inputs, :gstat_dz))
+        inputs[:gstat_dz] = 100.0
+    end
+    # uv nudging of the mean wind to the sounding (src/kernel/physics/uv_nudging.jl); 0 = off
+    if(!haskey(inputs, :uv_nudge_tau))
+        inputs[:uv_nudge_tau] = 0.0
+    end
+    if(!haskey(inputs, :uv_nudge_dz))
+        inputs[:uv_nudge_dz] = 100.0
+    end
+    if(!haskey(inputs, :uv_nudge_interval))
+        inputs[:uv_nudge_interval] = 2.0
+    end
+    # water-vapour (virtual temperature) buoyancy in the clear-air SGS N² (physics/SGS.jl)
+    if(!haskey(inputs, :sgs_n2_virtual))
+        inputs[:sgs_n2_virtual] = true
+    end
+    # surface flux of the moist MOST faces: :most (z0 MOST solve) or :ccm (SAM CCM ocean flux)
+    if(!haskey(inputs, :most_sfc_scheme))
+        inputs[:most_sfc_scheme] = :most
+    end
+    # crash guard (src/io/crash_guard.jl)
+    if(!haskey(inputs, :lcrash_guard))
+        inputs[:lcrash_guard] = false
+    end
+    if inputs[:qn_profile_interval] > 0 && !get(inputs, :lmoist, false)
+        error(" :qn_profile_interval > 0 needs :lmoist => true (qn comes from the microphysics)")
     end
 
     if(!haskey(inputs, :statistics_online_interval))
@@ -903,7 +916,7 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     end
     # NOTE :lmerge_coincident_nodes / :node_merge_tol are gone with the bespoke
     # shell reader. A watertight gmsh grid carries one node per seam location
-    # already, and Gridap's topology is built from the node ids in the file, so
+    # already, and the mesh topology is built from the node ids in the file, so
     # there is nothing to merge. A grid that really does duplicate its seam
     # nodes is a broken grid: fix it in gmsh (share the curves between panels)
     # rather than stitching it back together at read time.
@@ -1362,8 +1375,32 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
     end
 
     
+    #
+    # Dynamic SGS closures (SMAG/VREM). This block is the single source of
+    # truth for these keys: params_setup.jl reads them, it does not re-default
+    # them.
+    #
     if(!haskey(inputs, :lrichardson))
-        inputs[:lrichardson] = false #Default is artificial viscosity with constant coefficient
+        # Buoyancy (Richardson) correction on the eddy viscosity. Off by
+        # default to keep existing decks bit-identical; any stratified case —
+        # and every convective boundary layer — wants it ON, otherwise the full
+        # eddy diffusivity acts across a capping inversion and smears it.
+        inputs[:lrichardson] = false
+    end
+
+    if(!haskey(inputs, :C_s))
+        # Smagorinsky constant. 0.21 is the historical Jexpresso value; ABL LES
+        # normally runs 0.13-0.18 (Lilly 0.17, Deardorff/Moeng ~0.13 with
+        # shear). Since nu_t scales with C_s^2, the difference is a factor 1.4-2.6.
+        inputs[:C_s] = PhysicalConst{Float64}().C_s
+    end
+
+    if(!haskey(inputs, :lwall_damping))
+        # Near-wall limit l = min(C_s*Delta, kappa*z) on the SGS mixing length
+        # (SMAG only). Off by default: it needs the distance to the wall, which
+        # for a warped/terrain-following mesh is not the height above the
+        # domain floor.
+        inputs[:lwall_damping] = false
     end
 
     #
@@ -1523,9 +1560,6 @@ function mod_inputs_user_inputs!(inputs, rank = 0)
         inputs[:δtotal_energy] = 0.0
     end
 
-    if(!haskey(inputs, :lrichardson))
-        inputs[:lrichardson] = false
-    end
     if(!haskey(inputs, :CL))
         # :CL stands for Conservation Law.
         # :CL => CL()  means that we solve dq/dt + \nabla.F(q) = S(q)
@@ -1736,16 +1770,28 @@ function mod_inputs_check(inputs, key, value, error_or_warning::String)
 
 end
 
-function build_tspan(inputs, TFloat)
-    if get(inputs, :lamr, false) == true
-        amr_freq = inputs[:amr_freq]
-        Δt_amr   = amr_freq * inputs[:Δt]
-        [TFloat(inputs[:tinit]), TFloat(inputs[:tinit] + inputs[:amr_start_time] + Δt_amr)]
-    else
-        [TFloat(inputs[:tinit]), TFloat(inputs[:tend])]
+function _initial_time_window(inputs, T, run_start)
+    t, tend = T(inputs[:tinit]), T(inputs[:tend])
+    get(inputs, :lamr, false) || return (tspan = [t, tend], adapt_now = false)
+
+    interval = inputs[:amr_freq] * inputs[:Δt]
+    interval > 0 || throw(ArgumentError("AMR requires a positive :amr_freq * :Δt"))
+    restarting = get(inputs, :lrestart_amr, false) && inputs[:tinit] > run_start
+    origin = restarting ? run_start : inputs[:tinit]
+    next_adapt = T(origin + inputs[:amr_start_time] + interval)
+    adapt_now = false
+    if restarting
+        # Diagnostic checkpoints precede the AMR pass at the same time.
+        k = max(0, round(Int, (t - next_adapt) / interval))
+        nearest = T(next_adapt + k * interval)
+        tol = min(interval / 4, 8 * eps(max(abs(t), abs(nearest))))
+        adapt_now = t < tend && abs(t - nearest) <= tol
+        next_adapt = (adapt_now || nearest <= t) ? T(nearest + interval) : nearest
     end
+    return (tspan = [t, min(tend, next_adapt)], adapt_now = adapt_now)
 end
 
+build_tspan(inputs, TFloat) = _initial_time_window(inputs, TFloat, inputs[:tinit]).tspan
 
 function mod_inputs_print_welcome(rank = 0)
     if rank == 0
@@ -1753,6 +1799,7 @@ function mod_inputs_print_welcome(rank = 0)
         print(BLUE_FG(" # Welcome to ", RED_FG("jexpresso\n")))
         print(BLUE_FG(" # A Julia code to solve conservation laws with continuous spectral elements\n"))
         print(BLUE_FG(" #--------------------------------------------------------------------------------\n"))
+        Base.flush(stdout)
     end
 
 end

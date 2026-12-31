@@ -1,5 +1,4 @@
 using WriteVTK
-using P4est_wrapper
 
 include("./plotting/jeplots.jl")
 
@@ -53,6 +52,10 @@ end
 function call_user_uout(uout, u, qe, mp, ET, npoin, nvar, noutvar; μ_dsgs_pnode=nothing)
 
     if function_exists(@__MODULE__, :user_uout!)
+        # JEXPRESSO_DEV_STORAGE=1: the microphysics fields live on the device and
+        # user_uout! reads them per point on the host, so hand it a host view
+        # (one D2H per field, output time only).  No-op for host allocation.
+        mp = host_microphysics(mp)
         for ip=1:npoin
             user_uout!(ip, ET, @view(uout[ip,1:noutvar]), @view(u[ip,:]), @view(qe[ip,:]);
                        mp=mp, μ_dsgs_pnode=μ_dsgs_pnode)
@@ -495,7 +498,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
     # Write solution to vtk:
     #
     fout_name = string(OUTPUT_DIR, "/iter_", iout)
-    vtkfile = map(mesh.parts) do part
+    vtkfile = let part = _je_part(mesh.parts)
         vtkf = pvtk_grid(fout_name,
                          mesh.coords[1, 1:mesh.npoin],
                          mesh.coords[2, 1:mesh.npoin],
@@ -584,10 +587,25 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
             vtkf["schlieren",          VTKPointData()] = @view(schlieren[1:npoin, 2])
         end
 
+        # Numerical schlieren (see kernel/physics/schlieren.jl). Written
+        # straight to the file rather than through user_uout!, so switching
+        # it on is one line in user_inputs.jl and needs no change to the
+        # case's qoutvars or its user_uout! — which matters because not
+        # every case's user_uout! accepts extra keyword arguments.
+        #
+        #   schlieren_grad_rho : |∇ρ| [kg/m⁴], quantitative
+        #   schlieren          : exp(-k|∇ρ|/max|∇ρ|) ∈ [e^-k, 1], the image
+        #                        — plot greyscale REVERSED for the familiar
+        #                        dark-shock schlieren look
+        if schlieren !== nothing && size(schlieren, 1) == npoin
+            vtkf["schlieren_grad_rho", VTKPointData()] = @view(schlieren[1:npoin, 1])
+            vtkf["schlieren",          VTKPointData()] = @view(schlieren[1:npoin, 2])
+        end
+
         vtkf
     end
 
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
 
 end
 
@@ -658,7 +676,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_HEXAHEDRON, Int64[ip1, ip2, ip3, ip4, ip
     # Write solution:
     #
     fout_name = string(OUTPUT_DIR, "/iter_", iout)
-    vtkfile = map(mesh.parts) do part
+    vtkfile = let part = _je_part(mesh.parts)
         vtkf = pvtk_grid(fout_name,
                          mesh.coords[1, 1:mesh.npoin],
                          mesh.coords[2, 1:mesh.npoin],
@@ -733,7 +751,7 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_HEXAHEDRON, Int64[ip1, ip2, ip3, ip4, ip
         vtkf
     end
     
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
     
 end
 
@@ -780,17 +798,28 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
     end
     
     #Reference values only (definied in initial conditions)
-    fout_name = string(OUTPUT_DIR, "/", file_name, ".vtu")
-    
-    vtkfile = map(parts) do part
-        vtkf = pvtk_grid(file_name, view(mesh.coords,1,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin)*TFloat(0.0), cells, compress=false;
+    # The DIRECTORY has to be part of the name handed to pvtk_grid: WriteVTK
+    # resolves a bare basename against the process's working directory, not
+    # against anything this function knows. Passing `file_name` here wrote
+    # `grid_ho.pvtu` next to wherever Julia happened to be started while the
+    # caller printed that it had written it to OUTPUT_DIR -- a file that exists,
+    # says it succeeded, and is not where it says it is.
+    #
+    # No ".vtu" either: pvtk_grid appends its own extension (".pvtu" for the
+    # main file, and one ".vtu" per part inside a directory it names after the
+    # base). Handing it a name that already ends in ".vtu" yields
+    # "grid_ho.vtu.pvtu".
+    fout_name = string(OUTPUT_DIR, "/", file_name)
+
+    vtkfile = let part = _je_part(parts)
+        vtkf = pvtk_grid(fout_name, view(mesh.coords,1,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin)*TFloat(0.0), cells, compress=false;
                         part=part, nparts=nparts, ismain=(part==1))
         vtkf["part", VTKCellData()] = ones(isel -1) * part
         vtkf
     end
 
     
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
 end
 
 
@@ -831,16 +860,26 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_HEXAHEDRON, Int64[ip1, ip2, ip3, ip4, ip
     end
     
     #Reference values only (definied in initial conditions)
-    fout_name = string(OUTPUT_DIR, "/", file_name, ".vtu")
-    
-    # vtkfile = vtk_grid(fout_name, view(mesh.coords,1,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin)*TFloat(0.0), cells)
-    vtkfile = map(parts) do part
-        vtkf = pvtk_grid(file_name, view(mesh.coords,1,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin), view(mesh.coords,3,1:mesh.npoin), cells, compress=false;
+    # The DIRECTORY has to be part of the name handed to pvtk_grid: WriteVTK
+    # resolves a bare basename against the process's working directory, not
+    # against anything this function knows. Passing `file_name` here wrote
+    # `grid_ho.pvtu` next to wherever Julia happened to be started while the
+    # caller printed that it had written it to OUTPUT_DIR -- a file that exists,
+    # says it succeeded, and is not where it says it is.
+    #
+    # No ".vtu" either: pvtk_grid appends its own extension (".pvtu" for the
+    # main file, and one ".vtu" per part inside a directory it names after the
+    # base). Handing it a name that already ends in ".vtu" yields
+    # "grid_ho.vtu.pvtu".
+    fout_name = string(OUTPUT_DIR, "/", file_name)
+
+    vtkfile = let part = _je_part(parts)
+        vtkf = pvtk_grid(fout_name, view(mesh.coords,1,1:mesh.npoin), view(mesh.coords,2,1:mesh.npoin), view(mesh.coords,3,1:mesh.npoin), cells, compress=false;
                         part=part, nparts=nparts, ismain=(part==1))
         vtkf["part", VTKCellData()] = ones(isel -1) * part
         vtkf
     end
-    outfiles = map(vtk_save, vtkfile)
+    outfiles = vtk_save(vtkfile)
     # outfiles = vtk_save(vtkfile)
 end
 
@@ -1156,6 +1195,14 @@ function read_output(SD, INPUT_DIR::String, inputs, npoin, outformat::HDF5; nvar
 end
 
 
+# HDF5 is imported at run time (_ensure_hdf5_loaded!), after the functions below
+# have been entered. Call these wrappers through Base.invokelatest: the names h5open
+# and h5read are then looked up in the new world. Passing h5open itself to invokelatest
+# is not enough: as an argument it is evaluated in the caller's old world, where
+# Julia ≥ 1.12 raises an UndefVarError.
+_h5open(args...) = h5open(args...)
+_h5read(args...) = h5read(args...)
+
 function write_hdf5(SD, mesh::St_mesh, q::AbstractArray, qe::AbstractArray, t, title::String, OUTPUT_DIR::String, inputs, varnames; iout=1, nvar=1, case="")
     # PERF: pull HDF5 into Jexpresso's namespace on first use; no-op
     # after that. Eager-loading HDF5 in src/Jexpresso.jl cost every
@@ -1167,33 +1214,36 @@ function write_hdf5(SD, mesh::St_mesh, q::AbstractArray, qe::AbstractArray, t, t
     mpi_size = MPI.Comm_size(comm)
     #Write one HDF5 file timestep
     #
-    # PERF note above explains why HDF5 is loaded lazily via @eval; that
-    # `@eval` bumps the global world age, but this very function (write_hdf5)
-    # was already compiled/entered in the OLDER world before the bump, so a
-    # direct `h5open(...)` call here would raise a world-age MethodError
-    # ("running in world age N, while current world is N+1"). Base.invokelatest
-    # forces the call to resolve against the current (post-@eval) world.
+    # Base.invokelatest because the lazy import above bumped the world age past
+    # the one this function is running in (see _h5open).
     if rank == 0
         fout_name = string(OUTPUT_DIR, "/t.h5")
-        Base.invokelatest(h5open, fid -> write(fid, "time", t), fout_name, "w")
+        write_time = function (fid)
+            write(fid, "time", t)
+            if get(inputs, :_ci_node_coords, false)
+                dim = mesh.lmanifold ? 3 : mesh.nsd
+                write(fid, "node_coords", Array(mesh.coords[1:dim, 1:mesh.npoin]))
+            end
+        end
+        Base.invokelatest(_h5open, write_time, fout_name, "w")
     end
     #Write one HDF5 file per variable
     for ivar = 1:nvar
         fout_name = string(OUTPUT_DIR, "/var_", ivar,"_",rank, ".h5")
         idx = (ivar - 1)*mesh.npoin
 
-        # NOTE the shape of this call. `invokelatest(h5open, name, "w") do fid`
+        # NOTE the shape of this call. `invokelatest(_h5open, name, "w") do fid`
         # would pass the do-block as invokelatest's FIRST argument, i.e. call
-        # the closure with (h5open, name, "w") and fail with
-        #   MethodError: no method matching (::var"#…")(::typeof(h5open), …)
+        # the closure with (_h5open, name, "w") and fail with
+        #   MethodError: no method matching (::var"#…")(::typeof(_h5open), …)
         # The closure has to be invokelatest's second argument, so that it
-        # lands where h5open(f, name, mode) expects it — as at the t.h5 write
+        # lands where _h5open(f, name, mode) expects it — as at the t.h5 write
         # above.
         write_var = function (fid)
             write(fid, "q",  q[idx+1:ivar*mesh.npoin])
             write(fid, "qe", qe[1:mesh.npoin, ivar])
         end
-        Base.invokelatest(h5open, write_var, fout_name, "w")
+        Base.invokelatest(_h5open, write_var, fout_name, "w")
 
     end
 end
@@ -1209,11 +1259,9 @@ function read_hdf5(SD, INPUT_DIR::String, inputs, npoin, nvar)
     
     #read one HDF5 file time
     #
-    # Base.invokelatest needed here too: _ensure_hdf5_loaded!() lazily
-    # @eval's `using HDF5` at runtime, which bumps the world age past the
-    # one this function was compiled/entered in (see write_hdf5 above).
+    # Base.invokelatest needed here too (see _h5read).
     fout_name = string(INPUT_DIR, "/t.h5")
-    time = rank == 0 ? convert(Float64, Base.invokelatest(h5read, fout_name, "time")) : 0.0
+    time = rank == 0 ? convert(Float64, Base.invokelatest(_h5read, fout_name, "time")) : 0.0
     time = MPI.bcast(time, 0, comm)
     if inputs isa AbstractDict
         inputs[:tinit] = time
@@ -1226,11 +1274,41 @@ function read_hdf5(SD, INPUT_DIR::String, inputs, npoin, nvar)
     for ivar = 1:nvar
         fout_name   = string(INPUT_DIR, "/var_", ivar,"_",rank, ".h5")
         idx         = (ivar - 1)*npoin
-        q[:, ivar]  = convert(Array{Float64, 1}, Base.invokelatest(h5read, fout_name, "q"))
-        qe[:, ivar] = convert(Array{Float64, 1}, Base.invokelatest(h5read, fout_name, "qe"))
+        q[:, ivar]  = convert(Array{Float64, 1}, Base.invokelatest(_h5read, fout_name, "q"))
+        qe[:, ivar] = convert(Array{Float64, 1}, Base.invokelatest(_h5read, fout_name, "qe"))
     end
     
     return q, qe
+end
+
+function _vtu_header(filename)
+    raw_start, hdr = open(filename, "r") do f
+        # Restart history can make the XML header longer than a single block.
+        header = readuntil(f, "<AppendedData")
+        eof(f) && error("No <AppendedData> section in $filename")
+        skipchars(isspace, f)
+        readuntil(f, '>')
+        skipchars(isspace, f)
+        read(f, UInt8) == UInt8('_') || error("No '_' marker after <AppendedData> in $filename")
+        position(f), header
+    end
+
+    m = match(r"header_type=\"(\w+)\"", hdr)
+    HeaderT = (m !== nothing && m[1] == "UInt32") ? UInt32 : UInt64
+
+    return raw_start, hdr, HeaderT
+end
+
+function _vtu_connectivity(filename, count)
+    raw, header, HeaderT = _vtu_header(filename)
+    m = match(r"""<DataArray[^>]*type="(Int32|Int64)"[^>]*Name="connectivity"[^>]*offset="(\d+)"[^>]*>""", header)
+    m === nothing && error("Missing VTU connectivity in $filename")
+    T = m[1] == "Int64" ? Int64 : Int32
+    open(filename, "r") do io
+        seek(io, raw + parse(Int, m[2]))
+        read(io, HeaderT) == count * sizeof(T) || error("Invalid connectivity size in $filename")
+        return read!(io, Vector{T}(undef, count))
+    end
 end
 
 """
@@ -1242,20 +1320,7 @@ appended raw-binary format (as produced by WriteVTK.jl with `compress=false`).
 Returns `(data_dict, ncells)`.
 """
 function read_vtu_cell_data(filename::String, varnames::Vector{String})
-    raw_start, hdr = open(filename, "r") do f
-        buf    = read(f, 8192)
-        needle = codeunits("<AppendedData")
-        idx    = findfirst(needle, buf)
-        idx === nothing && error("No <AppendedData> section in $filename")
-        gt  = findnext(==(UInt8('>')), buf, last(idx))
-        pos = findnext(==(UInt8('_')), buf, gt)
-        pos === nothing && error("No '_' marker after <AppendedData> in $filename")
-        pos, String(buf[1:gt-1])
-    end
-
-    m = match(r"header_type=\"(\w+)\"", hdr)
-    HeaderT = (m !== nothing && m[1] == "UInt32") ? UInt32 : UInt64
-
+    raw_start, hdr, HeaderT = _vtu_header(filename)
     m = match(r"NumberOfCells=\"(\d+)\"", hdr)
     m === nothing && error("NumberOfCells not found in $filename")
     ncells = parse(Int, m[1])
@@ -1300,28 +1365,7 @@ the interleaved (x,y,z) array of length `3*npoin`.
 """
 function read_vtu_point_data(filename::String, varnames::Vector{String})
 
-    # --- Read the XML header (everything before the binary AppendedData block) ---
-    # WriteVTK.jl always puts the XML header in the first few KB.
-    raw_start, hdr = open(filename, "r") do f
-        buf    = read(f, 8192)
-        needle = codeunits("<AppendedData")
-        idx    = findfirst(needle, buf)
-        idx === nothing &&
-            error("No <AppendedData> section found in first 8192 bytes of $filename")
-        gt  = findnext(==(UInt8('>')), buf, last(idx))
-        # The '_' marker may be separated from '>' by a newline; scan forward.
-        pos = findnext(==(UInt8('_')), buf, gt)
-        pos === nothing &&
-            error("Could not find '_' marker after <AppendedData ...> in $filename")
-        # pos is the 1-based index of '_'; first data byte is at 0-based file offset = pos
-        pos, String(buf[1:gt-1])
-    end
-
-    # --- Extract metadata from the XML header via regex ---
-    # header_type (UInt32 or UInt64)
-    m = match(r"header_type=\"(\w+)\"", hdr)
-    HeaderT = (m !== nothing && m[1] == "UInt32") ? UInt32 : UInt64
-
+    raw_start, hdr, HeaderT = _vtu_header(filename)
     # NumberOfPoints
     m = match(r"NumberOfPoints=\"(\d+)\"", hdr)
     m === nothing && error("NumberOfPoints not found in VTU header of $filename")
@@ -1455,6 +1499,199 @@ Optional (auto-detected from `simulation.pvd` if absent):
 Each MPI rank reads its own piece file `iter_N/iter_N_<part>.vtu`
 where `part = MPI.Comm_rank + 1`.
 """
+# --- restart on a DIFFERENT rank count -------------------------------------------
+# The dump has one piece per writing rank (iter_N/iter_N_k.vtu). On another rank count
+# each rank reads the pieces whose bounding box overlaps its own points and maps them by
+# COORDINATES: a 1 mm lattice key with the 26 neighbours searched (the same node can
+# differ in the last bits between partitions) and, failing that, shifted by the
+# horizontal period (a seam node may carry x = xmin or xmax depending on its element).
+function _vtk_dump_pieces(vtk_dir, iout)
+    d  = joinpath(vtk_dir, "iter_$(iout)")
+    rx = Regex("^iter_$(iout)_(\\d+)\\.vtu\$")
+    fs = [f for f in readdir(d) if occursin(rx, f)]
+    sort!(fs; by = f -> parse(Int, match(rx, f)[1]))
+    return [joinpath(d, f) for f in fs]
+end
+
+function _vtk_gather_pieces(files, names, mesh, comm)
+    pad = 1.0
+    xmin, xmax = extrema(mesh.x); ymin, ymax = extrema(mesh.y); zmin, zmax = extrema(mesh.z)
+    Lx = MPI.Allreduce(xmax, MPI.MAX, comm) - MPI.Allreduce(xmin, MPI.MIN, comm)
+    Ly = MPI.Allreduce(ymax, MPI.MAX, comm) - MPI.Allreduce(ymin, MPI.MIN, comm)
+    out = Dict(n => Float64[] for n in names); xyz = Float64[]; nread = 0
+    for f in files
+        c, _ = read_vtu_point_data(f, ["__coords__"])
+        X = c["__coords__"]
+        px = @view X[1:3:end]; py = @view X[2:3:end]; pz = @view X[3:3:end]
+        # overlap test, periodic in x and y (a seam piece may sit at the far side)
+        okx = any(s -> maximum(px) + s >= xmin - pad && minimum(px) + s <= xmax + pad, (0.0, Lx, -Lx))
+        oky = any(s -> maximum(py) + s >= ymin - pad && minimum(py) + s <= ymax + pad, (0.0, Ly, -Ly))
+        okz = maximum(pz) >= zmin - pad && minimum(pz) <= zmax + pad
+        (okx && oky && okz) || continue
+        v, _ = read_vtu_point_data(f, vcat(names, ["__coords__"]))
+        for nm in names; append!(out[nm], Float64.(v[nm])); end
+        append!(xyz, Float64.(v["__coords__"]))
+        nread += 1
+    end
+    return out, xyz, nread, Lx, Ly
+end
+
+function _vtk_coord_map(xyz, mesh, Lx, Ly)
+    h = 1.0e-3
+    key(x, y, z) = (round(Int, x / h), round(Int, y / h), round(Int, z / h))
+    D = Dict{NTuple{3,Int}, Int}(); sizehint!(D, length(xyz) ÷ 3)
+    for j = 1:length(xyz) ÷ 3
+        D[key(xyz[3j-2], xyz[3j-1], xyz[3j])] = j
+    end
+    function find(x, y, z)
+        k = key(x, y, z)
+        j = get(D, k, 0); j > 0 && return j
+        for a = -1:1, b = -1:1, c = -1:1
+            j = get(D, (k[1] + a, k[2] + b, k[3] + c), 0); j > 0 && return j
+        end
+        return 0
+    end
+    npoin = length(mesh.x); ip_map = Vector{Int}(undef, npoin)
+    for ip = 1:npoin
+        x, y, z = mesh.x[ip], mesh.y[ip], mesh.z[ip]
+        j = find(x, y, z)
+        if j == 0
+            for sx in (0.0, Lx, -Lx), sy in (0.0, Ly, -Ly)
+                (sx == 0.0 && sy == 0.0) && continue
+                j = find(x + sx, y + sy, z); j > 0 && break
+            end
+        end
+        j > 0 || error("VTK restart: no dump point for mesh point $ip at ($x, $y, $z)")
+        ip_map[ip] = j
+    end
+    return ip_map
+end
+
+# VTK restart for the GIGALES energy decks (rho, rho u, ..., hl, rho qt, rho qp, p),
+# ported from hw/giga_les_sgsfix (Jexpresso_2): the deck unpacks the fields in its
+# user_read_vtu_point_data!, and AMR levels come back from the cell data.
+function read_vtk_restart_gigales!(q, mesh, inputs; output_dir="")
+    comm = MPI.COMM_WORLD
+    rank = MPI.Comm_rank(comm)
+    part = rank + 1
+
+    vtk_dir = get(inputs, :restart_vtk_input_dir, output_dir)
+
+    # Auto-detect iout and tinit from simulation.pvd if not provided
+    if !haskey(inputs, :restart_vtk_iout)
+        pvd_path = joinpath(vtk_dir, "simulation.pvd")
+        time_arr = [0.0]
+        iout_arr = [0.0]
+        if rank == 0
+            t_pvd, i_pvd = read_pvd_last_entry(pvd_path)
+            time_arr[1]  = t_pvd
+            iout_arr[1]  = Float64(i_pvd)
+        end
+        MPI.Bcast!(time_arr, 0, comm)
+        MPI.Bcast!(iout_arr, 0, comm)
+        inputs[:tinit]            = time_arr[1]
+        inputs[:restart_vtk_iout] = Int(iout_arr[1])
+        if rank == 0
+            @info " VTK restart (giga_les): last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
+        end
+    else
+        # Take tinit from the pvd timestamp of this dump, not from
+        # :diagnostics_at_times (built from the current DBG_DIAG_DT).
+        t_pvd = [-1.0]
+        if rank == 0
+            pvd_path = joinpath(vtk_dir, "simulation.pvd")
+            if isfile(pvd_path)
+                for line in eachline(pvd_path)
+                    m = match(r"timestep=\"([0-9eE+\-.]+)\"\s+file=\"iter_(\d+)\.pvtu\"", line)
+                    if m !== nothing && parse(Int, m.captures[2]) == inputs[:restart_vtk_iout]
+                        t_pvd[1] = parse(Float64, m.captures[1])
+                        break
+                    end
+                end
+            end
+        end
+        MPI.Bcast!(t_pvd, 0, comm)
+        if t_pvd[1] >= 0.0
+            inputs[:tinit] = t_pvd[1]
+        else
+            inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        end
+        if rank == 0
+            @info " VTK restart: snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
+        end
+    end
+
+    iout     = inputs[:restart_vtk_iout]
+    nparts   = MPI.Comm_size(comm)
+    part_str = lpad(part, ndigits(nparts), '0')
+    fname    = joinpath(vtk_dir, "iter_$(iout)", "iter_$(iout)_$(part_str).vtu")
+    pieces   = _vtk_dump_pieces(vtk_dir, iout)
+    names    = ["ρ", "ρu", "ρv", "ρw", "hl", "ρqt", "ρqp", "pressure"]
+    # a different writing rank count (or a piece that does not match this rank's points):
+    # gather the overlapping pieces and map by coordinates
+    lsame = length(pieces) == nparts && isfile(fname)
+    if lsame
+        _, npv = read_vtu_point_data(fname, ["__coords__"])
+        lsame = npv == mesh.npoin
+    end
+    lsame = MPI.Allreduce(lsame ? 1 : 0, MPI.MIN, comm) == 1
+
+    if rank == 0
+        @info lsame ? " Reading VTK restart (giga_les) from: $fname" :
+            " VTK restart (giga_les): $(length(pieces)) dump pieces for $nparts ranks -- mapping by coordinates"
+    end
+
+    if !function_exists(@__MODULE__, :user_read_vtu_point_data!)
+        error("""
+user_read_vtu_point_data! not found. Define it in your problem's user_primitives.jl:
+
+    function user_read_vtu_point_data!(q, vars, ip_map, mesh)
+        # vars is the Dict returned by read_vtu_point_data — keys are VTK variable names
+        # ip_map maps mesh point index to VTK array index
+        for ip = 1:mesh.npoin
+            j = ip_map[ip]
+            ρ = vars["ρ"][j]
+            # ... unpack and reconstruct conserved state ...
+            q.qn[ip, 1]   = ρ
+            q.qn[ip, end] = vars["pressure"][j]
+        end
+    end
+""")
+    end
+
+    if !lsame
+        vars, xyz, nread, Lx, Ly = _vtk_gather_pieces(pieces, names, mesh, comm)
+        ip_map = _vtk_coord_map(xyz, mesh, Lx, Ly)
+        user_read_vtu_point_data!(q, vars, ip_map, mesh)
+        nmax = MPI.Allreduce(nread, MPI.MAX, comm)
+        rank == 0 && @info " VTK restart (giga_les) complete by coordinates (up to $nmax pieces per rank, iout=$iout); ad_lvl from the p4est forest"
+        return nothing
+    end
+
+    vars, npoin_vtk = read_vtu_point_data(fname, vcat(names, ["__coords__"]))
+
+    npoin_vtk == mesh.npoin ||
+        error("Rank $rank: VTK point count ($npoin_vtk) ≠ mesh.npoin ($(mesh.npoin)).")
+
+    ip_map = vtk_to_mesh_ipmap(vars["__coords__"], mesh.x, mesh.y, mesh.z)
+
+    user_read_vtu_point_data!(q, vars, ip_map, mesh)
+
+    cdata, _ = read_vtu_cell_data(fname, ["gel_id", "ad_lvl"])
+    if haskey(cdata, "ad_lvl") && haskey(cdata, "gel_id")
+        stride = (mesh.ngl - 1)^3
+        for iel = 1:mesh.nelem
+            icell = (iel - 1) * stride + 1
+            @assert Int(cdata["gel_id"][icell]) == mesh.el2gel[iel] "gel_id mismatch at iel=$iel"
+            mesh.ad_lvl[iel] = Int(cdata["ad_lvl"][icell])
+        end
+    end
+
+    if rank == 0
+        @info " VTK restart (giga_les) complete (npoin=$(mesh.npoin), iout=$iout)"
+    end
+end
+
 function read_vtk_restart!(q, mesh, inputs, PhysConst; output_dir="")
     comm = MPI.COMM_WORLD
     rank = MPI.Comm_rank(comm)
@@ -1480,8 +1717,27 @@ function read_vtk_restart!(q, mesh, inputs, PhysConst; output_dir="")
             @info " VTK restart: last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
     else
-
-        inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        # Take tinit from the pvd timestamp of this dump, not from
+        # :diagnostics_at_times (built from the current DBG_DIAG_DT).
+        t_pvd = [-1.0]
+        if rank == 0
+            pvd_path = joinpath(vtk_dir, "simulation.pvd")
+            if isfile(pvd_path)
+                for line in eachline(pvd_path)
+                    m = match(r"timestep=\"([0-9eE+\-.]+)\"\s+file=\"iter_(\d+)\.pvtu\"", line)
+                    if m !== nothing && parse(Int, m.captures[2]) == inputs[:restart_vtk_iout]
+                        t_pvd[1] = parse(Float64, m.captures[1])
+                        break
+                    end
+                end
+            end
+        end
+        MPI.Bcast!(t_pvd, 0, comm)
+        if t_pvd[1] >= 0.0
+            inputs[:tinit] = t_pvd[1]
+        else
+            inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        end
         if rank == 0
             @info " VTK restart: snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
@@ -1552,20 +1808,21 @@ function write_p4est_checkpoint(output_dir::String, iter::Int, partitioned_model
         mkpath(dir)
     end
     MPI.Barrier(comm)
-    # save_data=0: no per-quadrant payload, forest topology only
-    # Dispatch on 2D (p4est_save) vs 3D (p8est_save) to avoid passing the wrong struct type.
-    if partitioned_model.pXest_type isa GridapP4est.P4estType
-        @outputrootonly P4est_wrapper.p4est_save(fname, partitioned_model.ptr_pXest, Cint(0))
-    else
-        @outputrootonly P4est_wrapper.p8est_save(fname, partitioned_model.ptr_pXest, Cint(0))
+    if partitioned_model isa JeForestModel
+        JeGeom.save_forest(partitioned_model.forest, fname)
+        MPI.Barrier(comm)
+        return nothing
     end
+    error("write_p4est_checkpoint: unsupported model type $(typeof(partitioned_model))")
 end
+
+include("amr_restart.jl")
 
 """
     read_vtk_amr_restart!(q, mesh, inputs; output_dir="", varnames=<gigales 7-var set>)
 
 VTK + p4est-forest AMR restart, usable by any case (2D or 3D) — pair with
-`:lrestart_amr`/`load_p4est_checkpoint_model`. Not to be confused with
+`:lrestart_amr`. Not to be confused with
 `read_vtk_restart!` (plain, non-AMR VTK restart for LESICP-style cases).
 Reads primitive point-data fields written by `user_uout!` (named `varnames`
 — must match the case's own `qoutvars`) and reconstructs the conserved state
@@ -1581,10 +1838,8 @@ Optional (auto-detected from simulation.pvd if absent):
 """
 function read_vtk_amr_restart!(q, mesh, inputs; output_dir="",
                            varnames=["ρ", "ρu", "ρv", "ρw", "hl", "ρqt", "ρqp", "pressure"])
-    comm = MPI.COMM_WORLD
+    comm = get_mpi_comm()
     rank = MPI.Comm_rank(comm)
-    part = rank + 1
-
     vtk_dir = get(inputs, :restart_vtk_input_dir, output_dir)
 
     # Auto-detect iout and tinit from simulation.pvd if not provided
@@ -1605,20 +1860,36 @@ function read_vtk_amr_restart!(q, mesh, inputs; output_dir="",
             @info " VTK restart: last snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
     else
-
-        inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        # Take tinit from the pvd timestamp of this dump, not from
+        # :diagnostics_at_times (built from the current DBG_DIAG_DT).
+        t_pvd = [-1.0]
+        if rank == 0
+            pvd_path = joinpath(vtk_dir, "simulation.pvd")
+            if isfile(pvd_path)
+                for line in eachline(pvd_path)
+                    m = match(r"timestep=\"([0-9eE+\-.]+)\"\s+file=\"iter_(\d+)\.pvtu\"", line)
+                    if m !== nothing && parse(Int, m.captures[2]) == inputs[:restart_vtk_iout]
+                        t_pvd[1] = parse(Float64, m.captures[1])
+                        break
+                    end
+                end
+            end
+        end
+        MPI.Bcast!(t_pvd, 0, comm)
+        if t_pvd[1] >= 0.0
+            inputs[:tinit] = t_pvd[1]
+        else
+            inputs[:tinit] = collect(Float64, inputs[:diagnostics_at_times])[inputs[:restart_vtk_iout]]
+        end
         if rank == 0
             @info " VTK restart: snapshot is iter_$(inputs[:restart_vtk_iout]) at t=$(inputs[:tinit]) s"
         end
     end
 
-    iout     = inputs[:restart_vtk_iout]
-    nparts   = MPI.Comm_size(comm)
-    part_str = lpad(part, ndigits(nparts), '0')
-    fname    = joinpath(vtk_dir, "iter_$(iout)", "iter_$(iout)_$(part_str).vtu")
-
+    iout = inputs[:restart_vtk_iout]
+    files, ends = _amr_piece_layout(vtk_dir, iout, mesh, comm)
     if rank == 0
-        @info " Reading VTK restart from: $fname"
+        @info "AMR restart: $(length(files)) saved VTU pieces → $(MPI.Comm_size(comm)) MPI ranks"
     end
 
     if !function_exists(@__MODULE__, :user_read_vtu_point_data!)
@@ -1639,23 +1910,9 @@ user_read_vtu_point_data! not found. Define it in your problem's user_primitives
 """)
     end
 
-    vars, npoin_vtk = read_vtu_point_data(fname, vcat(varnames, "__coords__"))
-
-    npoin_vtk == mesh.npoin ||
-        error("Rank $rank: VTK point count ($npoin_vtk) ≠ mesh.npoin ($(mesh.npoin)).")
-
-    ip_map = vtk_to_mesh_ipmap(vars["__coords__"], @view(mesh.coords[1,:]), @view(mesh.coords[2,:]), @view(mesh.coords[3,:]))
-
-    user_read_vtu_point_data!(q, vars, ip_map, mesh)
-
-    cdata, _ = read_vtu_cell_data(fname, ["gel_id", "ad_lvl"])
-    if haskey(cdata, "ad_lvl") && haskey(cdata, "gel_id")
-        stride = (mesh.ngl - 1)^mesh.nsd
-        for iel = 1:mesh.nelem
-            icell = (iel - 1) * stride + 1
-            @assert Int(cdata["gel_id"][icell]) == mesh.el2gel[iel] "gel_id mismatch at iel=$iel"
-            mesh.ad_lvl[iel] = Int(cdata["ad_lvl"][icell])
-        end
+    _amr_read_checked(comm) do
+        vars = _amr_local_fields(mesh, files, ends, varnames)
+        user_read_vtu_point_data!(q, vars, 1:mesh.npoin, mesh)
     end
 
     if rank == 0

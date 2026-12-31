@@ -122,72 +122,15 @@ end
 
 Build 1D Lagrange interpolation matrices for the TWO varying directions on a facet.
 
-CRITICAL: Extract coordinates from IPc_nodes and IPp_nodes arrays (already structured as ngl×ngl grids).
-
-Extract 1D lines along each varying direction:
-- Line in direction 1: take nodes with fixed j index (j=1), vary i from 1:ngl
-- Line in direction 2: take nodes with fixed i index (i=1), vary j from 1:ngl
-
-Each L matrix is ngl×ngl mapping one 1D line to corresponding 1D line.
-
-Tensor product: weight[child(i,j), parent(p1,p2)] = L1[i,p1] * L2[j,p2]
-
-This ensures correct high-order interpolation while maintaining partition of unity.
+For a face stored at index (i-1)*ngl+j, L1 acts on j and L2 acts on i.
 """
 function build_spatial_interpolation_matrices_from_facet_nodes(
     child_elem_id::Int, parent_elem_id::Int, local_facet_id::Int,
     IPc_nodes::Vector, IPp_nodes::Vector,
     mesh::St_mesh, ngl::Int
 )
-    # IPc_nodes and IPp_nodes are ngl² arrays representing ngl×ngl grids on the facet
-    # Grid position (i,j) maps to linear index: (i-1)*ngl + j
-
-    # Extract 1D lines along direction 1 (i-direction, j=1)
-    # and direction 2 (j-direction, i=1)
-
-    parent_line_1 = Vector{Int}()  # i-direction: j=1 (fixed)
-    parent_line_2 = Vector{Int}()  # j-direction: i=1 (fixed)
-    child_line_1 = Vector{Int}()
-    child_line_2 = Vector{Int}()
-
-    for i = 1:ngl
-        # Line 1: (i, 1) for i in 1:ngl
-        idx = (i - 1) * ngl + 1
-        if idx <= length(IPp_nodes)
-            push!(parent_line_1, Int(IPp_nodes[idx]))
-            push!(child_line_1, Int(IPc_nodes[idx]))
-        end
-    end
-
-    for j = 1:ngl
-        # Line 2: (1, j) for j in 1:ngl
-        idx = 0 * ngl + j  # i=1
-        if idx <= length(IPp_nodes)
-            push!(parent_line_2, Int(IPp_nodes[idx]))
-            push!(child_line_2, Int(IPc_nodes[idx]))
-        end
-    end
-
-    if isempty(parent_line_1) || isempty(parent_line_2) ||
-       isempty(child_line_1) || isempty(child_line_2)
-        error("Failed to extract 1D node lines from facet (IPp_nodes length=$(length(IPp_nodes)), IPc_nodes length=$(length(IPc_nodes)))")
-    end
-
-    # Each node line varies along one coordinate axis. Which one depends on the face's node ordering (mesh generator,
-    # p4est refinement), so it is taken from the parent line's spread rather than assumed per face id: the old fixed
-    # choice (e.g. line 1 along z on faces 1-2) gave a constant coordinate, and an all-NaN matrix, on meshes whose
-    # face nodes run the other way (gmsh-extruded boxes; found 10 Dec 2026 with the GPU sweep's h-AMR check). Where the
-    # old choice was right this is the same axis, so the same matrices.
-    1 <= local_facet_id <= 6 || error("Invalid local_facet_id: $local_facet_id")
-    pcoords(ns, a) = [mesh.coords[a, n] for n in ns if n > 0]
-    spread(ns, a) = (v = pcoords(ns, a); isempty(v) ? 0.0 : maximum(v) - minimum(v))
-    a2 = argmax([spread(parent_line_2, a) for a = 1:3])        # axis along line 2 (L1)
-    a1 = argmax([spread(parent_line_1, a) for a = 1:3])        # axis along line 1 (L2)
-    a1 == a2 && error("facet node lines run along the same axis (child $child_elem_id, parent $parent_elem_id, facet $local_facet_id)")
-    L1 = build_1d_lagrange_matrix(pcoords(parent_line_2, a2), pcoords(child_line_2, a2))
-    L2 = build_1d_lagrange_matrix(pcoords(parent_line_1, a1), pcoords(child_line_1, a1))
-
-    return L1, L2
+    parent_coord(ip, axis) = mesh.coords[axis, ip]
+    return _facet_interpolation_matrices(local_facet_id, IPc_nodes, IPp_nodes, mesh, parent_coord, ngl)
 end
 
 # ============================================================================
@@ -199,11 +142,8 @@ end
         local_facet_id, IPc_nodes, parent_global_ips, mesh, coord_cache, ngl
     ) -> (L1, L2)
 
-Like `build_spatial_interpolation_matrices_from_facet_nodes` but uses a
-`coord_cache::Dict{Int,NTuple{3,Float64}}` (keyed by GLOBAL IP) for parent
-node coordinates instead of `@view(mesh.coords[1,:])/y/z[local_ip]`.
-
-Child node coordinates still come from the local mesh (child is always local).
+Use parent coordinates in face order for periodic meshes. A dictionary
+indexed by global ID suffices when each ID has a unique position.
 """
 function build_spatial_interpolation_matrices_with_coord_cache(
     local_facet_id::Int,
@@ -213,40 +153,42 @@ function build_spatial_interpolation_matrices_with_coord_cache(
     coord_cache::Dict{Int, NTuple{3, Float64}},
     ngl::Int
 )
-    # Extract 1D lines: line1 = i-direction (j=1), line2 = j-direction (i=1)
-    parent_line_1 = Int[]
-    parent_line_2 = Int[]
-    child_line_1  = Int[]
-    child_line_2  = Int[]
+    parent_coord(gip, axis) = coord_cache[gip][axis]
+    return _facet_interpolation_matrices(local_facet_id, IPc_nodes, parent_global_ips, mesh, parent_coord, ngl)
+end
 
-    for i = 1:ngl
-        idx = (i - 1) * ngl + 1      # (i, j=1)
-        idx <= length(parent_global_ips) || continue
-        push!(parent_line_1, Int(parent_global_ips[idx]))
-        push!(child_line_1,  Int(IPc_nodes[idx]))
+function build_spatial_interpolation_matrices_with_coord_cache(
+    local_facet_id::Int, IPc_nodes::Vector{<:Integer}, parent_global_ips::Vector{<:Integer},
+    mesh::St_mesh, coords::AbstractVector{NTuple{3,Float64}}, ngl::Int
+)
+    length(coords) == length(parent_global_ips) || error("Incomplete parent coordinates on facet $local_facet_id")
+    parent_coord(i, axis) = coords[i][axis]
+    return _facet_interpolation_matrices(local_facet_id, IPc_nodes, eachindex(coords), mesh, parent_coord, ngl)
+end
+
+function _facet_interpolation_matrices(facet, child, parent, mesh, parent_coord, ngl)
+    1 <= facet <= 6 || error("Invalid local_facet_id: $facet")
+    length(parent) == length(child) == ngl^2 || error("Incomplete node lists on facet $facet")
+
+    # The face number alone does not determine the order of the two node lines.
+    function line_matrix(indices)
+        p = view(parent, indices)
+        c = view(child, indices)
+        all(>(0), p) && all(>(0), c) || error("Missing node on facet $facet")
+        spans = ntuple(3) do axis
+            lo, hi = extrema(ip -> parent_coord(ip, axis), p)
+            hi - lo
+        end
+        axis = argmax(spans)
+        xp = Float64[parent_coord(ip, axis) for ip in p]
+        xc = Float64[mesh.coords[axis, ip] for ip in c]
+        spans[axis] > 0 && allunique(xp) || error("Degenerate parent line on facet $facet")
+        return axis, build_1d_lagrange_matrix(xp, xc)
     end
-    for j = 1:ngl
-        idx = j                       # (i=1, j)
-        idx <= length(parent_global_ips) || continue
-        push!(parent_line_2, Int(parent_global_ips[idx]))
-        push!(child_line_2,  Int(IPc_nodes[idx]))
-    end
 
-    if isempty(parent_line_1) || isempty(parent_line_2)
-        error("Failed to extract 1D node lines from parent_global_ips (length=$(length(parent_global_ips)))")
-    end
-
-    get_coord(gip::Int, dim::Int) = coord_cache[gip][dim]
-    get_child(lip::Int, dim::Int) = dim == 1 ? mesh.coords[1,lip] : (dim == 2 ? mesh.coords[2,lip] : mesh.coords[3,lip])
-
-    # line axes from the parent lines' spread (see build_spatial_interpolation_matrices_from_facet_nodes)
-    1 <= local_facet_id <= 6 || error("Invalid local_facet_id: $local_facet_id")
-    pspread(ns, a) = (v = [get_coord(g, a) for g in ns if g > 0]; isempty(v) ? 0.0 : maximum(v) - minimum(v))
-    a2 = argmax([pspread(parent_line_2, a) for a = 1:3]); a1 = argmax([pspread(parent_line_1, a) for a = 1:3])
-    a1 == a2 && error("facet node lines run along the same axis (facet $local_facet_id)")
-    L1 = build_1d_lagrange_matrix([get_coord(g, a2) for g in parent_line_2 if g > 0], [get_child(c, a2) for c in child_line_2 if c > 0])
-    L2 = build_1d_lagrange_matrix([get_coord(g, a1) for g in parent_line_1 if g > 0], [get_child(c, a1) for c in child_line_1 if c > 0])
-
+    a1, L1 = line_matrix(1:ngl)
+    a2, L2 = line_matrix(1:ngl:ngl^2)
+    a1 != a2 || error("Both parent lines on facet $facet vary along axis $a1")
     return L1, L2
 end
 

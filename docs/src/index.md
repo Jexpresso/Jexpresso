@@ -181,7 +181,7 @@ To install and run the code assume Julia 1.11.0
 
 ```bash
 cd $JEXPRESSO_HOME
-julia --project=. -e "using Pkg; Pkg.instantiate(); Pkg.API.precompile()"
+julia --project=. -e 'using Pkg; Pkg.develop(path="../JeGeom.jl"); Pkg.instantiate(); Pkg.precompile()'
 ```
 followed by the following:
 

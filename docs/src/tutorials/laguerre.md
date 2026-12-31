@@ -104,6 +104,14 @@ Both storage modes (`:lsparse`) impose Dirichlet rows on the boundary edges of
 the finite domain (periodic and `"Laguerre"` interface edges excluded) and on
 the layer: inherited sides as above, homogeneous far end.
 
+The system solved is ``-\nabla^2 u + r\,u = S`` with `:rconst` = r
+(default 0), assembled as ``(K + r M)\,u = M S`` (K the stiffness, M the
+global mass) in both storage modes. `problems/Helmholtz/case1_laguerre` solves
+it with ``u = \sin(x/2)e^{-x/2}\cos y`` and r = 10 and imposes the exact
+solution on the finite boundaries; `:xfac_laguerre => 1.0` makes the layer
+reach x ≈ 51, where u has decayed (with 0.25 it stops at x ≈ 17 and the
+error is ``2\times10^{-4}``).
+
 ## Accuracy
 
 The layer converges spectrally in both `:nop` and `:nop_laguerre`. A

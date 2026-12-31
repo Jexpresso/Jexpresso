@@ -6,9 +6,12 @@
  test/CI-ref/. Adding a test to this suite means adding one line to
  test/ci_cases.jl — this file never changes.
 
- Run the whole suite locally with
+ Run the whole suite locally, with the same Julia flags as CI, with
 
-     julia --project=. -e 'using Pkg; Pkg.test()'
+     julia --project=. -e '
+         using Pkg
+         Pkg.test(; coverage=false,
+                    julia_args=["--check-bounds=auto", "--depwarn=no"])'
 
  or a single case with
 
@@ -56,6 +59,7 @@ isempty(problems) || error("test/ci_cases.jl is inconsistent with the " *
 # were not running. The per-case rows also carry per-case times, so a case
 # that has quietly grown to dominate the suite is visible.
 @testset verbose = true "Jexpresso CI suite" begin
+    length(CASES) == length(CI_CASES) && include("ci_amr.jl")
     if isempty(CASES)
         @warn "no CI cases selected — nothing to test"
     end

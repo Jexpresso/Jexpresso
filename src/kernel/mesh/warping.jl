@@ -1,89 +1,57 @@
 # Import necessary packages
 using Roots
 
+#
+# 2D terrain-following warp: z = zsurf(x) + σ (ztop - zsurf)/ztop, with σ the flat-grid
+# height, so the bottom follows the mountain and the top of the domain stays where it is.
+#
+#   * The warped height is written to mesh.coords, the array the metric terms, normals and
+#     output read, and mirrored into mesh.y. This function used to write mesh.y only, so
+#     everything built from mesh.coords saw a flat bottom: a "mountain" case ran with no
+#     mountain (the bottom boundary was flat, nothing forced the flow).
+#   * ztop is the top of the finite domain on ALL ranks (MPI max). A rank-local maximum
+#     warped the ranks that do not reach the top with a different σ scale, so their nodes
+#     no longer met the neighbours'.
+#   * Only the finite-domain nodes (1:npoin_original) move. The nodes of a Laguerre layer
+#     above the top are left as they are: their base, the top face, does not move (σ = ztop
+#     there), so the layer stays attached to it. Including them used to put ztop at the
+#     far end of the layer, which bent the top face.
+#
 function warp_mesh!(mesh,inputs)
-    am = inputs[:a_mount]
-    hm = inputs[:h_mount]
-    xc = inputs[:c_mount]
-    ztop = maximum(mesh.y)
-    zsurf = zeros(Float64,mesh.npoin)
-    sigma = zeros(Float64,mesh.npoin)
-    for i=1:mesh.npoin
-        sigma[i] = mesh.z[i]
-        
-        z = (ztop - zsurf[i])/ztop * sigma[i] + zsurf[i]
-        
-        mesh.z[i] = z
-    end
+    comm  = get_mpi_comm()
+    nfin  = mesh.npoin_original                 # finite-domain nodes (= npoin without a Laguerre layer)
+    ztop  = MPI.Allreduce(nfin > 0 ? maximum(@view(mesh.coords[2, 1:nfin])) : -Inf, MPI.MAX, comm)
+    zsurf = zeros(Float64, nfin)
+
     if (inputs[:mount_type] == "agnesi")
         am = inputs[:a_mount]
         hm = inputs[:h_mount]
         xc = inputs[:c_mount]
-        for ip = 1:mesh.npoin
-            x = mesh.x[ip]
+        for ip = 1:nfin
+            x = mesh.coords[1, ip]
             zsurf[ip] = hm*am*am/((x-xc)*(x-xc) + am*am)
-            #zsurf[ip] = hm/(1+ ((x-xc)/am)^2)
         end
     elseif (inputs[:mount_type] == "schar")
         ac = inputs[:a_mount]
         hc = inputs[:h_mount]
         lambdac = inputs[:lambda_mount]
-        for ip = 1:mesh.npoin
-            x = mesh.x[ip]
-            zsurf[ip] = hc * exp(-(x/ac)^2) * cospi(x/lambdac)^2 
+        for ip = 1:nfin
+            x = mesh.coords[1, ip]
+            zsurf[ip] = hc * exp(-(x/ac)^2) * cospi(x/lambdac)^2
         end
     end
-    
-    if inputs[:lstretch]
-        for ip = 1:mesh.npoin
-            stretching_factor = inputs[:stretch_factor]
-            sigma = mesh.y[ip]
 
-            # Normalize the sigma coordinate to the range [0, 1]
-            sigma_normalized = sigma / ztop
-
-            # Apply the non-linear power-law stretching function.
-            # This maps the uniform [0, 1] grid to a stretched [0, 1] grid where points
-            # are concentrated towards 0.
-            z_normalized = sigma_normalized ^ stretching_factor
-
-            # Map the stretched, normalized coordinate back to the physical z-domain,
-            # which spans from the bottom surface zsurf[ip] to the domain top ztop.
-            z = zsurf[ip] + z_normalized * (ztop - zsurf[ip])
-
-            # Update the grid point's vertical position with the new stretched value.
-            mesh.y[ip] = z
+    for ip = 1:nfin
+        sigma = mesh.coords[2, ip]
+        if inputs[:lstretch]
+            # power-law stretching of σ/ztop toward the bottom, then the same terrain map
+            z = zsurf[ip] + (sigma/ztop)^inputs[:stretch_factor] * (ztop - zsurf[ip])
+        else
+            z = (ztop - zsurf[ip])/ztop * sigma + zsurf[ip]
         end
-    else
-        for ip = 1:mesh.npoin
-            sigma[ip] = mesh.y[ip]
-            #if (mesh.y[ip] < 10000.0)  
-            z = (ztop - zsurf[ip])/ztop * sigma[ip] + zsurf[ip]
-            mesh.y[ip] = z
-            #=elseif (mesh.y[ip] < 15000.0)
-            factor = (15000-mesh.y[ip])/5000.0
-            z = (ztop - factor*zsurf[ip])/ztop * sigma[ip] + factor*zsurf[ip]
-            mesh.y[ip] = z 
-            end=#
-        end
+        mesh.coords[2, ip] = z
+        mesh.y[ip]         = z
     end
-    
-    
-    #=for iedge = 1:size(mesh.bdy_edge_in_elem,1)
-    iel = mesh.bdy_edge_in_elem[iedge]
-    comp = mesh.bdy_edge_comp[iedge]
-    for k=1:mesh.ngl
-    #if (mesh.bdy_edge_type[iedge] == "free_slip")
-    tag = mesh.bdy_edge_type[iedge]
-    ip = mesh.poin_in_bdy_edge[iedge,k]
-    @info "prewarp", mesh.y[ip]
-    if (mesh.y[ip] < 10.0)
-    mesh.y[ip] = (hm*(am^2))/((mesh.x[ip]-xc)^2 + am^2)
-    end
-    @info "postwarp", mesh.y[ip]
-    #end
-    end
-    end=#
 end
 
 function warp_mesh_3D!(mesh,inputs)
@@ -179,7 +147,7 @@ function warp_mesh_3D!(mesh,inputs)
     z_transition_end = inputs[:z_transition_end]    # Height where grid becomes fully flat (60% of domain)
     
     for ip = 1:mesh.npoin
-        sigma[ip] = mesh.z[ip]
+        sigma[ip] = mesh.coords[3,ip]
         
         # Original warped coordinate (follows topography)
         z_warped = zsurf[ip] + sigma[ip] * (ztop - zsurf[ip]) / ztop
@@ -210,8 +178,13 @@ function warp_mesh_3D!(mesh,inputs)
             # else: damping_factor remains 1.0 for sigma[ip] < z_transition_start
         end
 
-        mesh.z[ip] = sigma[ip] + damping_factor * (z_warped - sigma[ip])
-       
+        mesh.coords[3,ip] = sigma[ip] + damping_factor * (z_warped - sigma[ip])
+
+    end
+
+    # Keep mesh.z in sync so metrics and interpolation use the warped heights.
+    @inbounds for ip = 1:mesh.npoin
+        mesh.z[ip] = mesh.coords[3, ip]
     end
     
     #= Parameters for damping control (in normalized vertical coordinates) 

@@ -11,6 +11,21 @@ end
 #     return A\b
 #end
 
+"""
+    add_reaction_term!(L, r, M)
+
+L[i,i] += r*M[i] for every node (M: diagonal global mass vector).
+Sparse L: the stiffness diagonal is structurally nonzero, so this only
+changes stored values.
+"""
+function add_reaction_term!(L, r, M)
+    iszero(r) && return L
+    @inbounds for ip in eachindex(M)
+        L[ip,ip] += r*M[ip]
+    end
+    return L
+end
+
 function standard_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
 
     RHS   = KernelAbstractions.zeros(inputs[:backend], TFloat, Int64(sem.mesh.npoin))
@@ -31,11 +46,13 @@ function standard_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
     end
     RHS = sem.matrix.M.*RHS
 
-    if inputs[:lsparse] ==  false
-        for ip = 1:sem.mesh.npoin
-            sem.matrix.L[ip,ip] += inputs[:rconst][1]
-        end
-    end
+    #-----------------------------------------------------
+    # L is the stiffness ∫∇ψ_I·∇ψ_J, so L*q = M*RHS is -∇²q = RHS.
+    # Helmholtz/reaction term r*q: (L + r*M)*q = M*RHS, i.e.
+    # -∇²q + r*q = RHS, with M the (diagonal) global mass.
+    # Same for dense and sparse storage.
+    #-----------------------------------------------------
+    add_reaction_term!(sem.matrix.L, inputs[:rconst][1], sem.matrix.M)
 
     apply_boundary_conditions_lin_solve!(sem.matrix.L,
                                          0.0, params.qp.qe,

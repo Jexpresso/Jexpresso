@@ -185,6 +185,7 @@ function driver(nparts,
     #                    initialize. lwarmup pre-pass kept for memory-bound
     #                    runs that need a coarse-mesh JIT warmup.
     #---------------------------------------------------------
+    run_start = inputs[:tinit]  # initialize may replace tinit with a checkpoint time
     coupling = nothing
     if is_coupled
         @assert world !== nothing "world communicator must be supplied when is_coupled=true"
@@ -257,7 +258,9 @@ function driver(nparts,
     # Time span (shared by both standalone and coupled paths).
     #---------------------------------------------------------
     # Build tspan after initialize() so VTK/HDF5 restarts that update inputs[:tinit] are reflected.
-    tspan = build_tspan(inputs, TFloat)
+    amr_restart = inputs[:lrestart_amr]
+    window = _initial_time_window(inputs, TFloat, run_start)
+    tspan = window.tspan
 
     # PERF: during package precompilation (PrecompileTools @compile_workload)
     # this driver runs only to bake the hot-path JIT — RHS, the SciML
@@ -280,7 +283,9 @@ function driver(nparts,
     #---------------------------------------------------------
     if rank == 0 println(" # Params_setup ..................................") end
 
-    params, u = params_setup(sem, qp, inputs, OUTPUT_DIR, TFloat, tspan; coupling = coupling)
+    params, u = params_setup(sem, qp, inputs, OUTPUT_DIR, TFloat, tspan;
+                             coupling = coupling,
+                             restored_amr_state = amr_restart && inputs[:tinit] > run_start)
 
     if rank == 0 println(" # Params_setup .................................. DONE") end
 
@@ -296,17 +301,32 @@ function driver(nparts,
         # is_coupled / coupling are no-ops for standalone runs.
         #-----------------------------------------------------------------------------------
 
+        # Resume a pending pass before warming up on the new mesh.
+        if window.adapt_now
+            rank == 0 && println(" # AMR restart: adapting at t=", tspan[1])
+            prob, partitioned_model = amr_strategy!(inputs, params, u, tspan[1], partitioned_model)
+            params, u = prob.p, prob.u0
+        end
+
         # Precompile warm-up: run a 1-step solve OUTSIDE the @time block
         # so its JIT-compile allocations are not counted in the displayed
         # total. The real `time_loop!` call below then starts with all
         # the hot-path methods already specialized. Disable via
         # JEXPRESSO_PRECOMPILE_WARMUP=0 (env), --no-precompile-warmup
         # (CLI), or :lprecompile_warmup => false (user_inputs.jl).
+        #
+        # NOTE this warm-up THROWS THE STEP AWAY (it snapshots and restores the
+        # IC), so a large run pays an extra full-mesh RHS evaluation for it. On
+        # a big problem prefer the two-phase pre-compilation pass instead —
+        # JEXPRESSO_PRECOMPILE_PASS=1 / :lprecompile_pass => true — which
+        # compiles the same code on one REAL step inside time_loop! and then
+        # continues the simulation from it. When that pass is on, the call
+        # below returns immediately (see precompile_warmup_run!).
         precompile_warmup_run!(inputs, params, u, partitioned_model,
                                is_coupled, coupling)
 
         @time solution = time_loop!(inputs, params, u, partitioned_model,
-                                    is_coupled, coupling)
+                                    is_coupled, coupling; amr_restart = amr_restart)
 
         # PLOT NOTICE: Plotting is called from inside time_loop using callbacks.
 

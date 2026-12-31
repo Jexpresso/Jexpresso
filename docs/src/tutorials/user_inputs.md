@@ -87,6 +87,17 @@ function user_inputs()
 end
 ```
 
+## Misspelled inputs
+
+At the start of a run, Jexpresso lists the inputs that have no effect because nothing reads them, with the closest existing name if there is one:
+
+```
+ # WARNING: these inputs have no effect, because nothing in Jexpresso or in this case reads them:
+ #   :outfromat   (did you mean :outformat?)
+```
+
+The run continues. An input that only your case uses is recognized as soon as one of the case's own files, such as `initialize.jl`, mentions it. An input read by the code in `src` must be listed in `src/io/input_schema.jl` or `src/io/input_checks.jl`.
+
 ## Changing inputs without editing the deck
 
 A TOML file can replace values of `user_inputs.jl` for a single run. For example, `my_run.toml`:
@@ -107,6 +118,6 @@ or, in script form, `julia --project=. src/Jexpresso.jl CompEuler sod1d --overri
 * Keys are those of `user_inputs.jl`, without the colon. TOML requires quotes around non-ASCII keys such as `"Δt"`.
 * Numbers, strings, `true`/`false` and lists can be set, and a value must be of the same kind as the deck's. Inputs that are Julia objects, such as `:ode_solver` or `:visc_model`, can only be changed in the deck.
 * Overrides are applied before Jexpresso fills in its defaults, but after the deck has run. If a deck computes one input from another, overriding the second does not update the first.
-* A misspelled key is not detected. The log lists every override, and marks those the deck does not set.
+* The log lists every override, and marks those the deck does not set.
 
 Every run writes `resolved_inputs.toml` to its output directory, with the values it used after the deck, the overrides and the defaults were combined. The overrides file is saved next to it as `input_overrides.toml`.

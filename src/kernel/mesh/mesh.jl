@@ -2764,7 +2764,12 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
             # node merge. Build the interior + periodic face list here — same
             # inputs in scope, inside the cached region (its mesh-model inputs are
             # cache-skip-listed; its flat-array products are cached).
-            build_dg_faces_2D!(mesh)
+            # On an adaptive mesh the list is built further down, after the
+            # 2:1 mortar rows, because the periodic pairing has to leave out
+            # the sides those rows hold.
+            if !ladaptive
+                build_dg_faces_2D!(mesh)
+            end
         end
         # restructure_el2gel_for_periodicity_2D!(mesh, norx, "periodicx")
         # restructure_el2gel_for_periodicity_2D!(mesh, nory, "periodicy")
@@ -2893,8 +2898,11 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
         je_build_ncf!(mesh, model, backend, comm, rank, Int(ngl), pelm2elm)
         # Under DG a 2:1 face is coupled by a flux, which needs the mortar
         # rows. They are built from the glue that je_build_ncf! has just filled.
+        # The face list follows them, so that a 2:1 face on a periodic
+        # boundary is left to its mortar rows and is not paired.
         if inputs[:AD] == DiscGal() && mesh.nsd == 2
             build_dg_mortars_2D!(mesh)
+            build_dg_faces_2D!(mesh)
         end
     end
 
@@ -4769,6 +4777,18 @@ function build_dg_faces_2D!(mesh::St_mesh)
     sort(conv_map) == [1, 2, 3, 4] ||
         println(" # build_dg_faces_2D!: WARNING — the map is not a permutation of 1:4; a physical boundary facet on an unobserved side will be refused below")
 
+    # Sides that a 2:1 mortar row holds, as (element, slice). On an adaptive
+    # mesh build_dg_mortars_2D! has already run. A 2:1 face on a periodic
+    # boundary has such rows, and its three sides are not paired below. The
+    # set is empty on a mesh with no adaptivity.
+    mortar_sides = Set{Tuple{Int,Int}}()
+    for i = 1:length(mesh.dg_ncf_c)
+        push!(mortar_sides, (Int(mesh.dg_ncf_c[i]), Int(mesh.dg_ncf_lfc[i])))
+    end
+    for r = 1:length(mesh.dg_ncfp_p)
+        push!(mortar_sides, (Int(mesh.dg_ncfp_p[r]), Int(mesh.dg_ncfp_lfp[r])))
+    end
+
     # --- periodic pairs: upstream's centroid match, filter inverted ---------
     function periodic_pairs!(tag::String)
         # Which axis is NORMAL to this tag's faces? Never inferred from the
@@ -4812,6 +4832,7 @@ function build_dg_faces_2D!(mesh::St_mesh)
         tc(ip) = xnormal ? mesh.y[ip] : mesh.x[ip]
 
         els = Int[]; lfs = Int[]; ncm = TF[]; tcm = TF[]
+        mor = Bool[]                               # is the side held by a mortar row?
         for iedge_bdy = 1:length(mesh.bdy_edge_type)
             mesh.bdy_edge_type[iedge_bdy] == tag || continue
             e = mesh.bdy_edge_in_elem[iedge_bdy]
@@ -4826,6 +4847,7 @@ function build_dg_faces_2D!(mesh::St_mesh)
                 end
                 (nchi - nclo) <= 1.0e-8 * Lf || continue
                 push!(els, e); push!(lfs, lf); push!(ncm, ncsum); push!(tcm, tcsum)
+                push!(mor, (Int(e), lf) in mortar_sides)
             end
         end
         isempty(els) && return 0
@@ -4833,14 +4855,20 @@ function build_dg_faces_2D!(mesh::St_mesh)
         span = hi_val - lo_val
         span > 0 || error("build_dg_faces_2D!: $tag candidates all at one coordinate — mesh/tag inconsistency")
         tolside = 1.0e-8 * span
+        # A side on a 2:1 face is coupled by its mortar row and is left out
+        # of the pairs. One coarse side faces two fine ones there, so with
+        # them in the lists the two counts would differ.
         lo = Int[]; hi = Int[]
+        n_mortar = 0
         for idx = 1:length(els)
             if abs(ncm[idx] - lo_val) <= tolside
-                push!(lo, idx)
+                mor[idx] ? (n_mortar += 1) : push!(lo, idx)
             elseif abs(ncm[idx] - hi_val) <= tolside
-                push!(hi, idx)
+                mor[idx] ? (n_mortar += 1) : push!(hi, idx)
             end   # element-interior normal-constant slices fall through — correct
         end
+        n_mortar > 0 &&
+            println(" # build_dg_faces_2D!: tag \"$tag\": ", n_mortar, " sides are on 2:1 faces, left to the mortar rows")
         length(lo) == length(hi) || error("build_dg_faces_2D!: $tag side counts differ ($(length(lo)) vs $(length(hi)))")
         # Pair by sorted tangential order — no float-keyed Dict. The former sigdigits=6
         # key was RELATIVE rounding, which cannot collapse ~1e-12 arithmetic noise around
@@ -4939,7 +4967,9 @@ end
 # dg_ncf_* (one row for each fine side) and dg_ncfp_* (one row for each
 # coarse side). This function fills them from the forest's non-conforming
 # glue (non_conforming_facets, IPc_list, IPp_list). je_build_ncf! builds that
-# glue after build_dg_faces_2D! has run, so the rows cannot be built there.
+# glue near the end of mod_mesh_read_gmsh!, and this function is called right
+# after it. build_dg_faces_2D! runs next and reads these rows, so that it
+# does not pair the sides of a 2:1 face on a periodic boundary.
 # Slice ids are those of build_dg_faces_2D!. Each slice is found by matching
 # the glue's trace point ids against connijk, so the rows do not depend on
 # the glue's facet numbering.

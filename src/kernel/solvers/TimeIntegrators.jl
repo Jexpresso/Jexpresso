@@ -489,6 +489,8 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
         if (lwrite_time == true)
             append_pvd_entry(pvd_path, inputs[:tinit], "iter_$(idx).pvtu")
         end
+        status_output(:solution, inputs[:outformat], inputs[:tinit], idx, inputs[:output_dir];
+                      file = lwrite_time ? "iter_$(idx).pvtu" : nothing)
         println_rank(" # Write initial condition to ", typeof(inputs[:outformat]),
                      " ......... END"; msg_rank = rank)
     end
@@ -600,6 +602,7 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
             cp(tmp_restart_path, inputs[:restart_output_file_path]; force=true)
             rm(tmp_restart_path; recursive=true, force=true)
         end
+        status_output(:restart, res_fortmat, integrator.t, idx, inputs[:restart_output_file_path])
 
         println_rank(" #  writing restart ........................ DONE"; msg_rank = rank)
     end
@@ -729,6 +732,8 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
             if (lwrite_time == true)
                 append_pvd_entry(pvd_path, integrator.t, "iter_$(idx).pvtu")
             end
+            status_output(:solution, inputs[:outformat], integrator.t, idx, inputs[:output_dir];
+                          file = lwrite_time ? "iter_$(idx).pvtu" : nothing)
             # Save p4est forest checkpoint alongside VTK for AMR restart support.
             # p8est_save is MPI-collective: all ranks call together.
             # Julia closures capture `partitioned_model` by binding — it always
@@ -851,6 +856,7 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
         end
         println_rank(" # CRASH GUARD: non-finite state or ρ ≤ 0 at t=", integrator.t,
                      " (last good step t=", guard.tprev, "); writing iter_99990 and crash reports"; msg_rank = rank)
+        rank == 0 && status_error(string("crash guard: non-finite state or ρ ≤ 0 at t = ", integrator.t))
         if guard.valid && length(guard.uprev) == length(u)
             write_output(p.SD, guard.uprev, p.uaux, guard.tprev, 99990,
                          p.mesh, p.mp,
@@ -875,6 +881,19 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
     cb         = DiscreteCallback(condition, affect!; save_positions=(false,false))
     cb_amr     = DiscreteCallback(condition, affect!; save_positions=(false,false))
     cb_restart = DiscreteCallback(restart_condition, do_restart!; save_positions=(false,false))
+    # Run status (src/io/run_status.jl). The condition does the reporting and is
+    # always false: a callback that fires marks the state as modified, which can
+    # cost an extra rhs! and so an extra round of halo exchanges.
+    function status_condition(u, t, integrator)
+        in_warmup[] || status_step(Float64(t))
+        return false
+    end
+    cb_status = status_enabled() ?
+        DiscreteCallback(status_condition, integrator -> nothing; save_positions=(false,false)) :
+        nothing
+    # A solve that goes unstable returns normally, so its return code is checked.
+    status_check(sol) = rank == 0 && !SciMLBase.successful_retcode(sol) &&
+        status_error(string("the time integration stopped at t = ", sol.t[end], ": ", sol.retcode))
     # Coupled-mode exchange callback: fires once per accepted timestep,
     # sends Julia's interpolated solution to Alya so its MPI.Waitall in
     # the time loop can advance. Without this Alya hangs and never
@@ -1110,6 +1129,7 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
         cb_heartbeat !== nothing               && push!(_cbs, cb_heartbeat)
         cb_cfl !== nothing                     && push!(_cbs, cb_cfl)
         cb_ww !== nothing                      && push!(_cbs, cb_ww)
+        cb_status !== nothing                  && push!(_cbs, cb_status)
         callbacks_main = CallbackSet(_cbs...)
 
         # The `saveat` grid is built ONCE and shared by the pre-compilation
@@ -1325,6 +1345,7 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
                   internalnorm = mpi_internalnorm)
         end
 
+        status_time_loop(Float64(inputs[:tend]))
         if !_precompile_pass
             solution = run_single_phase()
         else
@@ -1453,6 +1474,7 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
                 params.dsgs_qnm2   .= dsgs_qnm2_snap
                 params.dsgs_thist[] = dsgs_thist_snap
                 reset_heartbeat!()
+                status_time_loop(Float64(inputs[:tend]))
                 solution = run_single_phase()
             else
                 solution = with_logger(solve_logger) do
@@ -1460,6 +1482,8 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
                 end
             end
         end
+
+        status_check(solution)
 
         # End-of-simulation per-function timing & allocation summary.
         # Set ENV["JEXPRESSO_ALLOC_SUMMARY"]="1" or :lalloc_summary => true
@@ -1483,24 +1507,31 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
     MPI.Barrier(comm)
 
     if inputs[:lamr] == true
+        cbs_amr = lfilter ? (cb_filter, cb_amr, cb_restart, cb_qn_prof, cb_guard) :
+                            (cb_amr, cb_restart, cb_qn_prof, cb_guard)
+        cb_status === nothing || (cbs_amr = (cbs_amr..., cb_status))
         while solution.t[end] < inputs[:tend]
+            status_phase(:mesh_adaptation)
             @mpi_time prob, partitioned_model = amr_strategy!(inputs, prob.p, solution.u[end][:], solution.t[end], partitioned_model)
             ad_lvl_max = MPI.Allreduce(maximum(prob.p.mesh.ad_lvl; init=0), MPI.MAX, comm)
             dt         = Float32(inputs[:Δt]/amr_dt_divisor(inputs, ad_lvl_max))
             println_rank(" #  dt=", dt; msg_rank = rank)
+            status_phase(:time_loop)
             @mpi_time solution = solve(prob,
                                 inputs[:ode_solver], dt=Float32(dt),
-                                callback = (lfilter ? CallbackSet(cb_filter, cb_amr, cb_restart, cb_qn_prof, cb_guard) : CallbackSet(cb_amr, cb_restart, cb_qn_prof, cb_guard)), tstops = tstops_amr,
+                                callback = CallbackSet(cbs_amr...), tstops = tstops_amr,
                                 save_everystep = false,
                                 adaptive=inputs[:ode_adaptive_solver],
                                 saveat = [],
                                 internalnorm = mpi_internalnorm);
+            status_check(solution)
             MPI.Barrier(comm)
             report_all_timers(prob.p.timers)
             MPI.Barrier(comm)
         end
     end
 
+    status_phase(:finalize)
     # Finalize online statistics: single Allreduce + write output
     if stats_online_start < Inf
         les_finalize_online!(params, solution.t[end])

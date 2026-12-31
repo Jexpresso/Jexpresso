@@ -12,6 +12,7 @@ pages = [
          "Tutorials" => Any["tutorials/running-jexpresso.md", 
                             "tutorials/newcase.md",
                             "tutorials/laguerre.md",
+                            "tutorials/run_status.md",
                             ],
         ]
 

@@ -100,6 +100,15 @@ parsed_equations_case_name = string(parsed_args["eqs_case"])
 parsed_CI_mode             = string(parsed_args["CI_MODE"])
 driver_file                = string(dirname(@__DIR__()), "/problems/drivers.jl")
 
+#--------------------------------------------------------
+# Optional machine-readable progress (src/io/run_status.jl).
+#--------------------------------------------------------
+_status_info = (equations = parsed_equations, case = parsed_equations_case_name,
+                ranks = nparts, pid = getpid())
+_status_file = get(ENV, "JEXPRESSO_STATUS_FILE", "")
+isempty(_status_file) || status_start(_status_file, rank; _status_info...)
+status_phase(:inputs)
+
 # Check if running under CI environment and set directory accordingly
 if parsed_CI_mode == "true"
     case_name_dir = string(dirname(@__DIR__()), "/test/CI-runs", "/", parsed_equations, "/", parsed_equations_case_name)
@@ -344,6 +353,10 @@ end
 if !isdir(OUTPUT_DIR)
     mkpath(OUTPUT_DIR)
 end
+if isempty(_status_file) && get(inputs, :lstatus_file, false) == true
+    status_start(joinpath(OUTPUT_DIR, "status.jsonl"), rank; _status_info...)
+end
+status_event(:output_dir; dir = abspath(OUTPUT_DIR))
 
 #--------------------------------------------------------
 # Create restart output/inupt directory if it doesn't exist:
@@ -439,6 +452,7 @@ if rank == 0
 end
 _t_withmpi = time_ns()
 distribute = je_partition(_local_comm)
+status_phase(:compile)   # driver() is compiled before its first line runs
 if JEXPRESSO_COUPLING_ENABLED
     if rank == 0
         @printf("DONE (%.2f s) → calling driver()\n", (time_ns() - _t_withmpi) / 1e9)
@@ -465,3 +479,4 @@ else
            OUTPUT_DIR,
            TFloat)
 end
+status_finish()

@@ -416,6 +416,8 @@ include(joinpath( "io", "gigales_stats.jl"))
 
 include(joinpath( "io", "crash_guard.jl"))
 
+include(joinpath( "io", "run_status.jl"))
+
 include(joinpath( "auxiliary", "auxiliary_functions.jl"))
 
 include(joinpath( "auxiliary", "checks.jl"))
@@ -599,7 +601,12 @@ end
 # preserved.
 if abspath(PROGRAM_FILE) == abspath(@__FILE__) &&
    ccall(:jl_generating_output, Cint, ()) == 0
-    include("./run.jl")
+    try
+        include("./run.jl")
+    catch e
+        status_error(e)
+        rethrow()
+    end
 end
 
 export @timers
@@ -659,7 +666,12 @@ function run_case(eqs::AbstractString, eqs_case::AbstractString;
     # the orchestration top-to-bottom in this module's scope. The
     # function/case-file redefinitions it performs are silent (only
     # module redefinitions print the WARNING).
-    Base.invokelatest(Base.include, @__MODULE__, joinpath(@__DIR__, "run.jl"))
+    try
+        Base.invokelatest(Base.include, @__MODULE__, joinpath(@__DIR__, "run.jl"))
+    catch e
+        status_error(e)
+        rethrow()
+    end
     return nothing
 end
 

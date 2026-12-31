@@ -15,7 +15,7 @@
 # mesh, or an MPI collective.
 #---------------------------------------------------------------------------------
 using Test
-using Jexpresso: restart_times, restart_due, flatten_times
+using Jexpresso: restart_times, restart_due, flatten_times, period_due
 
 @testset ":restart_time forms" begin
     @testset "period" begin
@@ -49,6 +49,13 @@ using Jexpresso: restart_times, restart_due, flatten_times
         end
         # A run resumed at a multiple does not write that restart again.
         @test restarts(0.125, 100.0, 300.0; tinit = 200.0) == [300.0]
+    end
+
+    # The radiation callback uses the same rule.
+    @testset "radiation period" begin
+        times = accumulate(+, fill(0.05, 6000))
+        @test count(i -> period_due(times[i], i == 1 ? 0.0 : times[i-1], 50.0), eachindex(times)) == 6
+        @test !period_due(1.0, 0.0, 0.0)
     end
 
     @testset "list" begin

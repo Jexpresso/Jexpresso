@@ -345,6 +345,19 @@ _push_times!(out::Vector{Float64}, x::Number) = (push!(out, Float64(x)); out)
 _push_times!(out::Vector{Float64}, x) = (for y in x; _push_times!(out, y); end; out)
 
 """
+    period_due(t, tprev, period) -> Bool
+
+Whether the step from `tprev` to `t` reaches or passes a multiple of `period`. True
+once per period, whatever the time step; never if `period` is not positive.
+"""
+function period_due(t, tprev, period)
+    period > 0 || return false
+    # The margin accepts a `t` that round-off left just short of the multiple.
+    nperiods(s) = floor(s / period + 1e-6)
+    return nperiods(t) > nperiods(tprev)
+end
+
+"""
     restart_times(spec) -> Union{Nothing, Vector{Float64}}
     restart_due(t, tprev, spec, times) -> Bool
 
@@ -377,12 +390,7 @@ the same test `condition` applies to `:diagnostics_at_times`.
 restart_times(spec::Number) = nothing
 restart_times(spec)         = flatten_times(spec)
 
-function restart_due(t, tprev, period::Number, ::Nothing)
-    period > 0 || return false
-    # The margin accepts a `t` that round-off left just short of the multiple.
-    nperiods(s) = floor(s / period + 1e-6)
-    return nperiods(t) > nperiods(tprev)
-end
+restart_due(t, tprev, period::Number, ::Nothing) = period_due(t, tprev, period)
 restart_due(t, _, _, times::Vector{Float64}) = any(==(t), times)
 
 function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_amr])
@@ -551,13 +559,7 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
         cfl_report(params, u, inputs[:tinit]; dt = inputs[:Δt])
     end
 
-    function rad_condition(u, t, integrator)
-        if (rem(t,rad_time) < 1e-3)
-            return true
-        else
-            return false
-        end
-    end
+    rad_condition(u, t, integrator) = period_due(t, integrator.tprev, rad_time)
 
     function do_radiation!(integrator)
         if (params.inputs[:RT_atmos_coupling])

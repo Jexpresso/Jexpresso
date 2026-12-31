@@ -67,11 +67,14 @@ JULIA_PKG_PRECOMPILE_AUTO=0 julia --project=. -e '
     Pkg.instantiate()'
 ```
 
-**Build and precompile** (slow the first time only):
+**Build and precompile** (about 15 minutes on 4 cores, the first time only):
 
 ```bash
 julia --project=. -e 'using Pkg; Pkg.build(); Pkg.precompile()'
 ```
+
+This can leave `profile.pb.gz` and `alloc-profile.pb.gz` in the repository root.
+Do not commit them; you can delete them.
 
 **MPI:** some tests launch 2 and 4 MPI ranks. Without any configuration,
 MPI.jl uses the MPI it downloads itself, which is what CI does, and there is

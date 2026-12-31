@@ -383,6 +383,8 @@ include(joinpath( "kernel", "Adaptivity", "Projection.jl"))
 
 include(joinpath( "kernel", "mpi", "mpi_communications.jl"))
 
+include(joinpath( "io", "input_overrides.jl"))
+
 include(joinpath( "io", "mod_inputs.jl"))
 
 include(joinpath( "io", "les_statistics.jl"))
@@ -634,11 +636,15 @@ export @timers
 # instead of problems/<eqs>/<eqs_case>; matches the third positional
 # arg of the historical command-line form.
 """
-    Jexpresso.run_case(eqs, eqs_case; CI_MODE=false)
+    Jexpresso.run_case(eqs, eqs_case; CI_MODE=false, overrides=nothing)
 
 Run a single Jexpresso case from the REPL. `eqs` and `eqs_case` are
 the directory names under `problems/<eqs>/<eqs_case>/` (e.g.
 `run_case("CompEuler", "3d")`). Returns `nothing`.
+
+`overrides` is the path of an optional TOML file whose values replace those
+of `user_inputs.jl` for this run, leaving the deck itself untouched. With
+`CI_MODE=true` the CI output conventions still win over it.
 
 Prefer this to `include("./src/Jexpresso.jl")` — the include path
 re-defines the module on every call (the `WARNING: replacing module
@@ -647,8 +653,10 @@ orchestration layer. With `run_case`, `using Jexpresso` happens
 exactly once per session and the second case onward is launch-cost-only.
 """
 function run_case(eqs::AbstractString, eqs_case::AbstractString;
-                  CI_MODE::Bool=false)
+                  CI_MODE::Bool=false,
+                  overrides::Union{Nothing,AbstractString}=nothing)
     push!(empty!(ARGS), String(eqs), String(eqs_case), string(CI_MODE))
+    overrides === nothing || push!(ARGS, "--overrides=$overrides")
     # run.jl is a script — no `module …` declaration — so re-`include`ing
     # it from inside the already-loaded Jexpresso module just re-runs
     # the orchestration top-to-bottom in this module's scope. The

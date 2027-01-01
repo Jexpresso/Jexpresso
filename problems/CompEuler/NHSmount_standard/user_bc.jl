@@ -38,6 +38,7 @@ function user_bc_dirichlet!(q, coords, t::AbstractFloat, tag::String, qbdy::Abst
 end
 
 function user_bc_dirichlet!(q, coords, t::AbstractFloat, tag::String, qbdy::AbstractArray, nx::AbstractFloat, ny::AbstractFloat,qe,::PERT)
+    y = coords[2]
 #    if (tag == "free_slip")
       
 if (y<=14950) #(abs(x) < 119500.0 && y<= 19950.0)
@@ -69,6 +70,7 @@ function user_bc_neumann(q::AbstractArray, gradq::AbstractArray, x::AbstractFloa
 end
 
 function user_bc_dirichlet_gpu(q,qe,coords,t,nx,ny,qbdy,lpert)
+    y = coords[2]
     T = eltype(q)
     u = qbdy[2]
     v = qbdy[3]

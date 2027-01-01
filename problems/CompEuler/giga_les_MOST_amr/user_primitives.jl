@@ -59,7 +59,7 @@ function user_read_vtu_point_data!(q, vars, ip_map, mesh)
     end
 end
 
-function user_uout!(ip, ET, uout, u, qe; mp = mp)
+function user_uout!(ip, ET, uout, u, qe; mp = mp, kwargs...)
 
     if ET == TOTAL()
         uout[1] = u[1]

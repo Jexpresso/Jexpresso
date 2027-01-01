@@ -1012,6 +1012,25 @@ function _je_sem_transfer(cells, mesh, Me, AD)
     return _je_assemble_transfer(cells, mesh, weights; continuous=!(AD isa DiscGal))
 end
 
+# Under DiscGal every point belongs to one element, so there is nothing to
+# average across elements. Each element's values are written to its points as
+# they are, and an element that the adapt did not change keeps its values bit
+# for bit. The mass-weighted form (w*v)/w changes some values in the last bit.
+function _je_sem_transfer(cells, mesh, Me, ::DiscGal)
+    npt, nf, nel = size(cells.values)
+    mesh.npoin == nel * npt ||
+        error("_je_sem_transfer: DiscGal expects npoin = nelem * points per element, got $(mesh.npoin) and $nel * $npt")
+    conn = reshape(mesh.connijk, nel, npt)
+    q = Matrix{TFloat}(undef, mesh.npoin, nf)
+    for e in 1:nel
+        slot = cells.slot[e]
+        for f in 1:nf, l in 1:npt
+            q[conn[e, l], f] = cells.values[l, f, slot]
+        end
+    end
+    return q
+end
+
 function _je_shell_transfer(cells, mesh, met)
     w = kron(met.ω, met.ω)
     weights = w .* transpose(reshape(met.Je, mesh.nelem, length(w)))

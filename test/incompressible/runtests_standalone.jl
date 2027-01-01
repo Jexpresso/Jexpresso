@@ -3,14 +3,14 @@
 
      julia --project=. test/incompressible/runtests_standalone.jl [group ...]
 
- Groups: operators, pressure, order, advection, bc, density, scalar, slip, filter, inertial, box3d, cavity (default: all). They also
+ Groups: operators, pressure, order, advection, bc, density, scalar, slip, filter, inertial, curved, box3d, cavity (default: all). They also
  run under mpiexec, with the same tolerances.
 ==============================================================================#
 include("setup_case.jl")
 include("ghia.jl")
 using Test
 
-const ALL_GROUPS = ["operators", "pressure", "order", "advection", "bc", "density", "scalar", "slip", "filter", "inertial", "box3d", "cavity"]
+const ALL_GROUPS = ["operators", "pressure", "order", "advection", "bc", "density", "scalar", "slip", "filter", "inertial", "curved", "box3d", "cavity"]
 const GROUPS = isempty(ARGS) ? ALL_GROUPS : copy(ARGS)
 issubset(GROUPS, ALL_GROUPS) || error("unknown test group in $GROUPS; choose from $ALL_GROUPS")
 on(g) = g in GROUPS
@@ -326,6 +326,31 @@ if on("inertial")
             say("shear layer ", name(alg), ", filter rate ", σ, ": energy ", round(k0; digits = 5), " -> ", round(k1; digits = 5))
             @test k1 < k0 && abs(k1 - 0.42506) < 1e-3      # 0.42506 at order 12
         end
+    end
+end
+
+if on("curved")
+    """
+    Drag and lift coefficients of the cylinder: F_d = -∫ μ∇u_d·∇ψ + ∫ p ∂_dψ, where ψ is 1 on its
+    nodes and 0 on all others. Every sum is over elements, so it holds on several ranks.
+    """
+    function cylinder_force(q, pr, p)
+        g, w, di = p.ins.g, p.ins.w, p.ins.g.inner; n = g.npoin
+        ψ = [Float64(hypot(p.mesh.coords[1, ip] - 0.2, p.mesh.coords[2, ip] - 0.2) < 0.05 + 1e-9) for ip = 1:n]
+        Kψ = zeros(n, 1); J.ins_stiffness!(Kψ, reshape(ψ, :, 1), fill(Float64(p.visc_coeff[2]), n), g, w)
+        G = zeros(n, 2); J.ins_gradient!(G, ψ, g, w)
+        return [20*(J.ins_dot(di, pr, G[:, d]) - J.ins_dot(di, q[:, 1+d], Kψ[:, 1])) for d = 1:2]
+    end
+    @testset "cylinder in a channel, Re = 20" begin
+        # Schäfer & Turek (1996): drag 5.5795, lift 0.0106
+        f = map((true, false)) do exact
+            geo = exact ? Dict("cylinder" => (:circle, 0.2, 0.2, 0.05)) : Dict{String,Any}()
+            q, pr, p = run_incomp("cylinder2d"; nop = 5, μ = [0.0, 0.005, 0.005], Δt = 0.001, tend = 2.0, exact_geometry = geo)
+            c = cylinder_force(q, pr, p)
+            say("cylinder ", exact ? "curved" : "straight", ": drag ", round(c[1]; digits = 4), ", lift ", round(c[2]; digits = 4)); c
+        end
+        @test abs(f[1][1] - 5.5795) < 0.03 && abs(f[1][2] - 0.0106) < 0.004
+        @test abs(f[1][1] - 5.5795) < 0.5abs(f[2][1] - 5.5795)     # the curved wall matters
     end
 end
 

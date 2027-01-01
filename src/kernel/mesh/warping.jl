@@ -12,14 +12,15 @@ using Roots
 #   * ztop is the top of the finite domain on ALL ranks (MPI max). A rank-local maximum
 #     warped the ranks that do not reach the top with a different σ scale, so their nodes
 #     no longer met the neighbours'.
-#   * Only the finite-domain nodes (1:npoin_original) move. The nodes of a Laguerre layer
-#     above the top are left as they are: their base, the top face, does not move (σ = ztop
+#   * Only the finite-domain nodes move (1:npoin_original when there is a Laguerre layer).
+#     The nodes of a Laguerre layer above the top are left as they are: their base, the top face, does not move (σ = ztop
 #     there), so the layer stays attached to it. Including them used to put ztop at the
 #     far end of the layer, which bent the top face.
 #
 function warp_mesh!(mesh,inputs)
     comm  = get_mpi_comm()
-    nfin  = mesh.npoin_original                 # finite-domain nodes (= npoin without a Laguerre layer)
+    # Finite-domain nodes. In 2D, npoin_original is only set when there is a Laguerre layer.
+    nfin  = mesh.lLaguerre ? mesh.npoin_original : mesh.npoin
     ztop  = MPI.Allreduce(nfin > 0 ? maximum(@view(mesh.coords[2, 1:nfin])) : -Inf, MPI.MAX, comm)
     zsurf = zeros(Float64, nfin)
 

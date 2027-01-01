@@ -577,7 +577,7 @@ function user_inputs()
         :linitial_refine     => false,
         :init_refine_lvl     => 1,
         :ladapt              => false,
-        :amr                 => false,
+        :lamr                => false,
         #---------------------------------------------------------------------------
         # AMR parameters
         #---------------------------------------------------------------------------

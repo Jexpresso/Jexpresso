@@ -27,8 +27,6 @@ function user_inputs()
         #---------------------------------------------------------------------------
         :lvisc                => false, #false by default
         #:visc_model           => "dsgs", #"none", "dsgs"
-        :νx                   => 0.000015, #kinematic viscosity constant
-        :νy                   => 0.000015, #kinematic viscosity constant
         #---------------------------------------------------------------------------
         # Mesh paramters and files:
         #---------------------------------------------------------------------------

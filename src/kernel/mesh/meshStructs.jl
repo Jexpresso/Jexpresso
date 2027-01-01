@@ -78,6 +78,7 @@ Base.@kwdef mutable struct St_mesh{TInt, TFloat, backend}
     
     nelem::Union{TInt, Missing} = 1
     nelem_semi_inf::Union{TInt, Missing} = 0# Semi infinite elements for Laguerre BC
+    nelem_corner::Union{TInt, Missing} = 0  # Laguerre corner elements (2D)
     nelem_int::Union{TInt, Missing} = 1    # internal elements
     npoin::Union{TInt, Missing} = 1        # This is updated after populating with high-order nodes
     npoin_original::Union{TInt, Missing} =1# Storage for original npoin if modified for Laguerre semi_inf
@@ -122,6 +123,8 @@ Base.@kwdef mutable struct St_mesh{TInt, TFloat, backend}
     facet_cell_ids::JeGeom.ConnTable{Int64}   = JeGeom.ConnTable(Int64[1, 1], Int64[])
 
     connijk_lag::Array{TInt,4} = KernelAbstractions.zeros(backend,TInt, 0, 0, 0, 0)
+    # 2D Laguerre corner elements (ngr x ngr), where two Laguerre faces meet
+    connijk_lag_corner::Array{TInt,3} = KernelAbstractions.zeros(backend,TInt, 0, 0, 0)
     connijk::Array{TInt,4} =  KernelAbstractions.zeros(backend,TInt, 0, 0, 0, 0)
     conn_edgesijk::Array{Int64,2} = KernelAbstractions.zeros(backend, TInt, 0, 0)    # edge analogue of connijk
     conn_facesijk::Array{Int64,2} = KernelAbstractions.zeros(backend, TInt, 0, 0)    # face analogue of connijk

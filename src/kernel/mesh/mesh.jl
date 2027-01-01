@@ -2471,13 +2471,20 @@ function mod_mesh_read_gmsh!(mesh::St_mesh, inputs::Dict{Symbol,Any}, nparts::In
             lay = build_laguerre_layer_2D(mesh.x, mesh.y, mesh, inputs, comm)
             mesh.connijk_lag = KernelAbstractions.zeros(backend, TInt, Int64(n_semi_inf), Int64(mesh.ngl), Int64(mesh.ngr), 1)
             KernelAbstractions.copyto!(backend, mesh.connijk_lag, lay.connijk_lag)
+            # corner elements, where two Laguerre faces meet (laguerre_layer.jl)
+            mesh.nelem_corner   = lay.nelem_corner
+            # the periodic renumbering (restructure_for_periodicity.jl) does not know them
+            lay.ncorner_global > 0 && any(t -> bc_is_periodic_tag(String(t)), mesh.bdy_edge_type) &&
+                error("Laguerre corner elements (two Laguerre faces meeting) are not supported with periodic boundaries.")
+            mesh.connijk_lag_corner = KernelAbstractions.zeros(backend, TInt, Int64(lay.nelem_corner), Int64(mesh.ngr), Int64(mesh.ngr))
+            KernelAbstractions.copyto!(backend, mesh.connijk_lag_corner, lay.connijk_lag_corner)
             x_new = KernelAbstractions.zeros(backend, TFloat, lay.npoin)
             y_new = KernelAbstractions.zeros(backend, TFloat, lay.npoin)
             KernelAbstractions.copyto!(backend, x_new, TFloat.(lay.x))
             KernelAbstractions.copyto!(backend, y_new, TFloat.(lay.y))
             mesh.npoin_original = mesh.npoin
             mesh.npoin = lay.npoin
-            mesh.gnpoin += lay.ncol_global*(mesh.ngr-1)
+            mesh.gnpoin += lay.ncol_global*(mesh.ngr-1) + lay.ncorner_global*(mesh.ngr-1)^2
             mesh.gip2ip = KernelAbstractions.zeros(backend, TInt, mesh.gnpoin)
             mesh.x = x_new
             mesh.y = y_new

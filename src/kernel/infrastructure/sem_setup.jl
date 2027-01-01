@@ -93,8 +93,8 @@ end
 # HERE, where the message can say so — not several hundred lines later as a
 # DimensionMismatch inside params_setup.
 #
-# metrics is either a St_metrics or, for Laguerre runs, a (metrics1, metrics2)
-# tuple; only the first carries the CG element count. `Je` is allocated as
+# metrics is either a St_metrics or, for Laguerre runs, a (metrics1, metrics2[,
+# metrics3]) tuple; only the first carries the CG element count. `Je` is allocated as
 # (nelem, Q+1, ...) and the mass matrix as npoin (or npoin × npoin when the
 # quadrature is exact and unlumped), which is all we need to compare.
 function _sem_cache_shape_ok(metrics, matrix, mesh, Qξ::Int)
@@ -103,6 +103,11 @@ function _sem_cache_shape_ok(metrics, matrix, mesh, Qξ::Int)
         Je = getproperty(m, :Je)
         size(Je, 1) == Int64(mesh.nelem) || return false
         size(Je, 2) == Int64(Qξ) + 1     || return false
+        # 2D Laguerre: (metrics1, metrics2, metrics3), the third for the
+        # corner elements
+        if metrics isa Tuple && hasproperty(mesh, :nelem_corner) && Int64(mesh.nelem_corner) > 0
+            (length(metrics) >= 3 && size(metrics[3].Je, 1) == Int64(mesh.nelem_corner)) || return false
+        end
         if matrix isa NamedTuple && haskey(matrix, :Minv)
             size(matrix.Minv, 1) == Int64(mesh.npoin) || return false
         end
@@ -387,6 +392,13 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
                 if (inputs[:lwarp]) warp_mesh!(mesh,inputs) end
             end     
 
+            # corner elements, where two Laguerre faces meet (ngr x ngr):
+            # CPU, inexact, conservative, continuous Galerkin only
+            if MPI.Allreduce(Int(mesh.nelem_corner), MPI.SUM, comm) > 0
+                (QT == Inexact() && !(CL isa NCL) && AD == ContGal() && inputs[:backend] == CPU()) ||
+                    error("Laguerre corner elements (two Laguerre faces meeting) need :backend => CPU(), " *
+                          "inexact integration, CL and ContGal.")
+            end
             if loaded_from_cache
                 metrics = cached_metrics
                 matrix  = cached_matrix
@@ -397,8 +409,10 @@ function sem_setup(inputs::Dict, nparts, distribute, args...)
 
                 metrics2 = allocate_metrics_laguerre(SD, mesh.nelem_semi_inf, nbdy_facets, Qξ, mesh.ngr, TFloat, inputs[:backend])
                 build_metric_terms!(metrics2, mesh, basis1, basis2, Nξ, Qξ, mesh.ngr, mesh.ngr, ξ, ω1, ω2, TFloat, COVAR(), SD; backend = inputs[:backend])
+                metrics3 = allocate_metrics_laguerre(SD, mesh.nelem_corner, 0, mesh.ngr - 1, mesh.ngr - 1, TFloat, inputs[:backend])
+                build_metric_terms_corner!(metrics3, mesh, inputs)
 
-                metrics = (metrics1, metrics2)
+                metrics = (metrics1, metrics2, metrics3)
                 if (rank == 0) println(" # Build metrics ...... DONE") end
 
                 matrix = matrix_wrapper_laguerre(AD, SD, QT, basis, ω, mesh, metrics, Nξ, Qξ, TFloat;

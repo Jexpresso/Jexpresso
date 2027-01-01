@@ -453,7 +453,7 @@ function write_vtk(SD::NSD_2D, mesh::St_mesh, q::Array, qaux::Array, mp,
     # write_vtk runs once per output snapshot, so on a 100-element nop=4 grid that
     # was ~4800 throw-away allocations per file. `subelem` itself was write-only.
     #
-    ncells = nelem*(ngl-1)^2 + nelem_semi_inf*(ngl-1)*(ngr-1)
+    ncells = nelem*(ngl-1)^2 + nelem_semi_inf*(ngl-1)*(ngr-1) + mesh.nelem_corner*(ngr-1)^2
     cells  = Vector{typeof(MeshCell(VTKCellTypes.VTK_QUAD, Int64[1, 2, 4, 3]))}(undef, ncells)
     
     isel = 1
@@ -483,6 +483,10 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
                 isel = isel + 1
             end
         end
+    end
+    for (ip1, ip2, ip3, ip4) in laguerre_corner_subcells(mesh)
+        cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
+        isel = isel + 1
     end
 
     #
@@ -765,7 +769,8 @@ function write_vtk_grid_only(SD::NSD_2D, mesh::St_mesh, file_name::String, OUTPU
     # was ~4800 throw-away allocations per file. `subelem` itself was write-only.
     #
     cells = Vector{typeof(MeshCell(VTKCellTypes.VTK_QUAD, Int64[1, 2, 4, 3]))}(
-                undef, mesh.nelem*(mesh.ngl-1)^2)
+                undef, mesh.nelem*(mesh.ngl-1)^2 + mesh.nelem_semi_inf*(mesh.ngl-1)*(mesh.ngr-1) +
+                       mesh.nelem_corner*(mesh.ngr-1)^2)
     
     isel = 1
     for iel = 1:mesh.nelem
@@ -795,6 +800,10 @@ cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
             end
         end
         #end
+    end
+    for (ip1, ip2, ip3, ip4) in laguerre_corner_subcells(mesh)
+        cells[isel] = MeshCell(VTKCellTypes.VTK_QUAD, Int64[ip1, ip2, ip3, ip4])
+        isel = isel + 1
     end
     
     #Reference values only (definied in initial conditions)
@@ -1941,7 +1950,7 @@ function write_NetCDF(SD::NSD_2D, mesh::St_mesh, q::Array, qaux::Array, mp,
     nelem          = mesh.nelem
     nelem_semi_inf = mesh.nelem_semi_inf
     if (nelem_semi_inf > 0)
-        subelem = Array{Int64}(undef, nelem*(ngl-1)^2+nelem_semi_inf*(ngl-1)*(ngr-1), 4)
+        subelem = Array{Int64}(undef, nelem*(ngl-1)^2+nelem_semi_inf*(ngl-1)*(ngr-1)+mesh.nelem_corner*(ngr-1)^2, 4)
     else
         subelem = Array{Int64}(undef, nelem*(ngl-1)^2, 4)
     end
@@ -1981,6 +1990,13 @@ function write_NetCDF(SD::NSD_2D, mesh::St_mesh, q::Array, qaux::Array, mp,
                 isel = isel + 1
             end
         end
+    end
+    for (ip1, ip2, ip3, ip4) in laguerre_corner_subcells(mesh)
+        subelem[isel, 1] = mesh.ip2gip[ip1]
+        subelem[isel, 2] = mesh.ip2gip[ip2]
+        subelem[isel, 3] = mesh.ip2gip[ip3]
+        subelem[isel, 4] = mesh.ip2gip[ip4]
+        isel = isel + 1
     end
 
     #

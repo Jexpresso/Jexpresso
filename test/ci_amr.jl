@@ -6,7 +6,8 @@ using MPI, Test
                           ("test_amr_restart.jl", 1),
                           ("test_amr_geometry.jl", 1), ("test_amr_geometry.jl", 4),
                           ("test_amr_conservation.jl", 2),
-                          ("test_laguerre_amr_transfer.jl", 1))
+                          ("test_laguerre_amr_transfer.jl", 1),
+                          ("test_laguerre_corner_layer.jl", 1), ("test_laguerre_corner_layer.jl", 2))
         @testset "$file (n=$ranks)" begin
             script = joinpath(@__DIR__, file)
             julia = `$(Base.julia_cmd()) --project=$(Base.active_project())`

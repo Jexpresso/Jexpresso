@@ -280,6 +280,22 @@ function params_setup(sem,
         qbdy_lag_gpu     = gpuAux_lag.qbdy_lag_gpu
         lag_side_n, lag_far_n = laguerre_bc_normals_gpu(sem.mesh, T, backend)
         
+        # Corner elements (2D, two Laguerre faces meeting; laguerre_layer.jl):
+        # ngr x ngr, Laguerre in both directions, with their own metrics and
+        # element work arrays. nothing without corners.
+        lag_corner = nothing
+        if sem.mesh.SD == NSD_2D() && sem.mesh.nelem_corner > 0
+            ngr_c = Int(sem.mesh.ngr); nel_c = Int(sem.mesh.nelem_corner)
+            fluxes_c = allocate_fluxes_lag(sem.mesh.SD, ngr_c, ngr_c, T, backend; neqs = qp.neqs)
+            lag_corner = (; conn = sem.mesh.connijk_lag_corner, nelem = nel_c, metrics = sem.metrics[3],
+                          F = fluxes_c.F_lag, G = fluxes_c.G_lag, S = fluxes_c.S_lag,
+                          uprimitive = fluxes_c.uprimitive_lag,
+                          rhs_el       = zeros(T, nel_c, ngr_c, ngr_c, qp.neqs),
+                          rhs_diff_el  = zeros(T, nel_c, ngr_c, ngr_c, qp.neqs),
+                          rhs_diffξ_el = zeros(T, nel_c, ngr_c, ngr_c, qp.neqs),
+                          rhs_diffη_el = zeros(T, nel_c, ngr_c, ngr_c, qp.neqs))
+        end
+
         fy_t_lag         = transpose(sem.fy_lag)
         q_t_lag          = filter_lag.q_t_lag
         q_ti_lag         = filter_lag.q_ti_lag
@@ -355,7 +371,8 @@ function params_setup(sem,
         ncf_Je = sem.mesh.lLaguerre ? sem.metrics[1].Je : sem.metrics.Je
         ncf_ω  = sem.mesh.lLaguerre ? sem.ω[1] : sem.ω
         ncf_lag = sem.mesh.lLaguerre ?
-            (; conn = sem.mesh.connijk_lag, Je = sem.metrics[2].Je, ω = sem.ω[1], ω_lag = sem.ω[2]) : nothing
+            (; conn = sem.mesh.connijk_lag, Je = sem.metrics[2].Je, ω = sem.ω[1], ω_lag = sem.ω[2],
+               cconn = sem.mesh.connijk_lag_corner, cJe = sem.metrics[3].Je) : nothing
         g_dss_cache_qp = setup_assembler(sem.mesh.SD, qp.qn, sem.mesh.ip2gip, sem.mesh.gip2owner)
         if !restored_amr_state
             conformity4ncf_q!(qp.qn, rhs_el_tmp, @view(utmp[:,:]), vaux,
@@ -651,6 +668,7 @@ function params_setup(sem,
                   rhs_diff_el_lag,
                   rhs_diffξ_el_lag, rhs_diffη_el_lag,
                   RHS_lag, RHS_visc_lag, uprimitive_lag, 
+                  lag_corner,
                   SD=sem.mesh.SD, sem.QT, sem.CL, sem.AD,
                   sem.SOL_VARS_TYPE, sem.volume_flux,
                   neqs=qp.neqs,

@@ -189,6 +189,15 @@ function _bc_laguerre_nodes_2D!(ips, tags, ns, mesh, metrics, TF, inputs)
             push!(ips, C[e, i, ngr]); push!(tags, tag)
             push!(ns, (TF(tx), TF(ty), zero(TF)))
         end
+        # far edges of the corner elements (two Laguerre faces meeting),
+        # without the nodes already listed by a face column
+        seen = Set(ips)
+        for (ip, nx, ny) in laguerre_corner_far_nodes(mesh.connijk_lag_corner, mesh.coords, mesh.nelem_corner, ngr)
+            ip in seen && continue
+            push!(seen, ip)
+            push!(ips, ip); push!(tags, tag)
+            push!(ns, (TF(nx), TF(ny), zero(TF)))
+        end
     end
     return nothing
 end

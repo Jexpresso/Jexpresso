@@ -8,7 +8,7 @@
  The environment variable wins if both are given.
 
  The file holds one JSON object per line. Every line has "event" and "time"
- (Unix seconds); docs/src/tutorials/run_status.md lists the events.
+ (local date and time); docs/src/tutorials/run_status.md lists the events.
 
  Rank 0 writes the file. The other ranks only add a line if they fail with an
  error, because rank 0 may then never return from a collective. Nothing here is
@@ -60,8 +60,17 @@ function _status_json(x::AbstractString)
     return String(take!(io))
 end
 
+# Local date and time with the offset from UTC (ISO 8601), e.g.
+# 2027-01-01T04:16:05.759-06:00.
+function _status_time(t = time())
+    seconds, ms = divrem(floor(Int, 1000t), 1000)
+    offset = Libc.strftime("%z", seconds)   # such as -0600
+    return string(Libc.strftime("%Y-%m-%dT%H:%M:%S", seconds), ".", lpad(ms, 3, '0'),
+                  offset[1:3], ":", offset[4:5])
+end
+
 function _status_write(status::RunStatus, event, fields)
-    line = string("{\"event\":", _status_json(event), ",\"time\":", _status_json(round(time(); digits = 3)))
+    line = string("{\"event\":", _status_json(event), ",\"time\":", _status_json(_status_time()))
     for (key, value) in pairs(fields)
         line = string(line, ",", _status_json(key), ":", _status_json(value))
     end

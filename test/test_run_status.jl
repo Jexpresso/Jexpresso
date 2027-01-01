@@ -50,7 +50,7 @@ in_tempdir(f) = mktempdir(dir -> f(joinpath(dir, "sub", "status.jsonl")))
             lines = read_status(path)
             @test events(path) == ["run_start", "phase", "output", "run_end"]
             @test lines[1]["format"] == STATUS_FORMAT && lines[1]["ranks"] == 2 && lines[1]["case"] == "sod1d"
-            @test all(line -> line["time"] > 1e9, lines)
+            @test all(line -> occursin(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}[+-]\d\d:\d\d$", line["time"]), lines)
             @test lines[3]["format"] == "vtk" && lines[3]["dir"] == abspath("out")
             @test lines[3]["t"] == 0.5 && lines[3]["index"] == 3 && lines[3]["file"] == "iter_3.pvtu"
 

@@ -5,7 +5,7 @@ Jexpresso can report the progress of a run in a small text file, so that a scrip
 * set `:lstatus_file => true` in `user_inputs.jl`. The file is `status.jsonl` in the output directory, and starts once that directory has been created;
 * set the environment variable `JEXPRESSO_STATUS_FILE` to the path of the file. It then covers the whole run, including errors in the case files. This is the better choice for a program that launches Jexpresso, and it wins if both are given.
 
-An existing file is replaced. Each line is one JSON object with the keys `event` and `time` (Unix time in seconds):
+An existing file is replaced. Each line is one JSON object with the keys `event` and `time` (local date and time with the offset from UTC, in ISO 8601 format):
 
 | `event` | Other keys |
 |---|---|
@@ -20,7 +20,7 @@ An existing file is replaced. Each line is one JSON object with the keys `event`
 For example:
 
 ```json
-{"event":"progress","time":1.7986e9,"step":412,"t":0.0412,"tend":0.2,"wall_s":3.1,"eta_s":11.9}
+{"event":"progress","time":"2027-01-01T04:19:11.321-06:00","step":412,"t":0.0412,"tend":0.2,"wall_s":3.1,"eta_s":11.9}
 ```
 
 * `progress` is written at most once per second, and at the last step.

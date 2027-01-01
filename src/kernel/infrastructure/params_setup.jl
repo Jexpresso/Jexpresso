@@ -44,6 +44,13 @@ function params_setup(sem,
     end
 
     backend = inputs[:backend]
+
+	  if !get(inputs, :loptimization, false) && !(T <: AbstractFloat)
+        error("Number type T = $T is not a float. Non-float types require :loptimization => true.")
+		    #Safeguard. ForwardDiff.jl for optimization may use non-float type for T. 
+		    #Checking here to make sure that T<:AbstractFloat if this is not an optimization run.
+    end
+	
     # JEXPRESSO_DEV_STORAGE=1 (:storage_backend => CUDABackend(), user_inputs.jl):
     # the arrays the host only READS live on the GPU, everything the host mutates
     # stays on `backend`.  Only allocate_SamMicrophysics is switched over: it is

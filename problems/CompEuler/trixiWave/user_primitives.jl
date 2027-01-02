@@ -5,7 +5,7 @@ end
 
 function user_primitives!(u,qe,uprimitive,::PERT)
     uprimitive[1] = u[1]+qe[1]
-    uprimitive[2] = u[1]+qe[2]
+    uprimitive[2] = u[2]+qe[2]
 end
 
 

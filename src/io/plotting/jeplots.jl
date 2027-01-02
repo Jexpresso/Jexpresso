@@ -261,7 +261,7 @@ function plot_results!(SD::NSD_1D, mesh::St_mesh, q::Array, title::String, OUTPU
                        color = color, label = "")
 
         Plots.ylims!(fig, -0.03, 0.03)
-        fout_name = string(OUTPUT_DIR, "/ivar", ivar, "-it", iout, ".eps")
+        fout_name = string(OUTPUT_DIR, "/ivar", ivar, "-it", iout, ".png")
         _savefig_silent(fig, fout_name)
         fig
     end

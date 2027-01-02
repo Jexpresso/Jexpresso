@@ -2962,7 +2962,7 @@ function any_nonconforming_facets(mesh)
 end
 
 function conformity4ncf_q!(q, q_el_tmp, q_tmp, vaux, g_dss_cache,
-                           SD::NSD_1D, QT::Inexact, conn::AbstractArray, mesh, Minv, Je, ω, AD, params; ladapt = true, neqs = 4) 
+                           SD::NSD_1D, QT::Inexact, conn::AbstractArray, mesh, Minv, Je, ω, AD, params; ladapt = true, neqs = 4, lag = nothing)
     nothing 
 end
 
@@ -2971,7 +2971,7 @@ function conformity4ncf_q!(q, q_el_tmp, q_tmp, vaux, g_dss_cache,
                            q_el, q_el_pro,
                            cache_ghost_p, q_ghost_p,
                            cache_ghost_c, q_ghost_c,
-                           interp; ladapt = true, neqs = 4)
+                           interp; ladapt = true, neqs = 4, lag = nothing)
     nelem = mesh.nelem
     npoin = mesh.npoin
     ngl = mesh.ngl
@@ -2988,6 +2988,18 @@ function conformity4ncf_q!(q, q_el_tmp, q_tmp, vaux, g_dss_cache,
                     q_tmp[ip,ieq] += ωJac*q[ip,ieq]
                 end
             end
+        end
+    end
+    # Laguerre layer elements (lag = (; conn, Je, ω, ω_lag)): their lumped
+    # mass-weighted values, so that the division by the full mass (Minv
+    # includes the layer) is a true average. The layer has no hanging nodes:
+    # its own nodes come back unchanged, and the base nodes on the face are
+    # averaged with the right weights. Without this the layer rows were
+    # zeroed (and qe there too, at setup).
+    if lag !== nothing
+        for ieq = 1:neqs, e = 1:size(lag.conn, 1), j = 1:size(lag.conn, 3), i = 1:ngl
+            ip = lag.conn[e,i,j,1]
+            q_tmp[ip,ieq] += lag.ω[i]*lag.ω_lag[j]*lag.Je[e,i,j]*q[ip,ieq]
         end
     end
     if ladapt == true
@@ -3025,7 +3037,7 @@ function conformity4ncf_q!(q, q_el_tmp, q_tmp, vaux, g_dss_cache,
                            q_el, q_el_pro,
                            cache_ghost_p, q_ghost_p,
                            cache_ghost_c, q_ghost_c,
-                           interp; ladapt = true, neqs = 4)
+                           interp; ladapt = true, neqs = 4, lag = nothing)
     # DG: no projection onto the conforming space — inter-element coupling is the
     # numerical flux. Strictly more specific than the untyped-AD method above
     # (AD is a value argument there, not a dispatch parameter), so fully additive.
@@ -3038,7 +3050,9 @@ function conformity4ncf_q!(q, q_el_tmp, q_tmp, vaux, g_dss_cache,
                            q_el, q_el_pro,
                            cache_ghost_p, q_ghost_p,
                            cache_ghost_c, q_ghost_c,
-                           interp; ladapt=true, neqs=5)
+                           interp; ladapt=true, neqs=5, lag=nothing)
+    # The callers pass `lag` (the 2D Laguerre layer) for every dimension.
+    lag === nothing || error("conformity4ncf_q!: Laguerre layers are not supported in 3D")
     nelem = mesh.nelem
     npoin = mesh.npoin
     ngl = mesh.ngl

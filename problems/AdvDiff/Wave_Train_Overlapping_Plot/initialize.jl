@@ -27,8 +27,11 @@ function initialize(SD, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, TFloat)
             
         end
 
-        varnames = ["h","u"]
-        write_output(NSD_1D(), q.qn, mesh, OUTPUT_DIR, inputs, varnames, PNG())
+        if (inputs[:lwrite_initial] == true)
+            for ivar=1:length(qvars)
+                plot_initial(SD, @view(mesh.coords[1,:]), q.qn[:,ivar], ivar, OUTPUT_DIR)
+            end
+        end
     else
         k = initialize_gpu!(inputs[:backend])
         k(q.qn, q.qe; ndrange = (mesh.npoin))

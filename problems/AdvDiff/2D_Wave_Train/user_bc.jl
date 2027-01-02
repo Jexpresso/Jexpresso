@@ -38,6 +38,7 @@ function user_bc_dirichlet!(q, coords, t::AbstractFloat, tag::String, qbdy::Abst
 end
 
 function user_bc_dirichlet!(q, coords, t::AbstractFloat, tag::String, qbdy::AbstractArray, nx::AbstractFloat, ny::AbstractFloat,qe,::PERT)
+    y = coords[2]
   if (y < 0.01)
     qbdy[2] = 0.025*sinpi(2*30*t/5000.0)
   end

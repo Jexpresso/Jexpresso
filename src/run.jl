@@ -215,6 +215,9 @@ if overrides_file !== nothing
     end
 end
 
+# Report misspelled inputs before the defaults and internal keys are added.
+rank == 0 && warn_unused_inputs(inputs, case_name_dir)
+
 # Make the case directory available to the mesh/SEM cache helpers so cache
 # files live next to user_inputs.jl (per-case), not next to the shared
 # *.msh file.  This is what lets two cases that happen to point at the same

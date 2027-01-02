@@ -10,6 +10,7 @@ using Test
 
 const ROOT = normpath(joinpath(@__DIR__, ".."))
 include(joinpath(ROOT, "src", "io", "input_schema.jl"))
+include(joinpath(ROOT, "src", "io", "input_checks.jl"))
 
 function julia_files(dirs...)
     files = String[]
@@ -88,6 +89,27 @@ function keys_read()
         end
     end
     return found
+end
+
+"Keys that src/ or problems/drivers.jl takes from `inputs` or `….inputs`."
+function keys_of_inputs()
+    is_inputs(x) = x === :inputs || (x isa Expr && x.head === :. && quoted_symbol(x.args[2]) === :inputs)
+    found = Set{Symbol}()
+    for path in [julia_files("src"); joinpath(ROOT, "problems", "drivers.jl")]
+        walk(parse_file(path)) do x
+            key = nothing
+            if x.head === :ref && length(x.args) == 2 && is_inputs(x.args[1])
+                key = quoted_symbol(x.args[2])
+            elseif x.head === :call && length(x.args) >= 3 && is_inputs(x.args[2]) &&
+                   x.args[1] in (:get, :haskey, :delete!, :mod_inputs_check)
+                key = quoted_symbol(x.args[3])
+            end
+            key === nothing || push!(found, key)
+        end
+    end
+    # Set by Jexpresso itself, not by a deck.
+    return filter(k -> !startswith(String(k), "_") &&
+                       !(k in (:parsed_equations, :parsed_equations_case_name)), found)
 end
 
 literal(x) = x isa Union{Number,String} ||
@@ -172,6 +194,38 @@ const KNOWN_EXCEPTIONS = [
             @testset "$(s.key)" begin
                 @test s.key in read_somewhere
             end
+        end
+    end
+
+    @testset "every key the code reads is listed" begin
+        found    = keys_of_inputs()
+        unlisted = sort!(filter(!is_known_input, collect(found)))
+        stale    = sort!(collect(setdiff(OTHER_INPUT_KEYS, found)))
+        isempty(unlisted) || println("Add to input_schema.jl or input_checks.jl: ", unlisted)
+        isempty(stale)    || println("No longer read, remove from input_checks.jl: ", stale)
+        @test isempty(unlisted)
+        @test isempty(stale)
+        @test isempty(intersect(OTHER_INPUT_KEYS, [s.key for s in INPUT_SCHEMA]))
+        @test length(found) > 300     # the scan itself still works
+    end
+
+    @testset "inputs nothing reads are reported" begin
+        mktempdir() do dir
+            write(joinpath(dir, "initialize.jl"), "f(inputs) = get(inputs, :my_amplitude, 1.0)")
+            write(joinpath(dir, "user_inputs.jl"), "user_inputs() = Dict(:my_unread_input => 1)")
+            inputs = Dict{Symbol,Any}(:tend => 1.0, :radiation_time_step => 1.0, :_internal => 1,
+                                      :my_amplitude => 2.0)
+            @test isempty(unused_inputs(inputs, dir))
+            @test isempty(sprint(io -> warn_unused_inputs(inputs, dir; io)))
+
+            for (typed, meant) in (:tned => :tend, :dt => :Δt, :mu => :μ, :Tend => :tend,
+                                   :lvsic => :lvisc, :outfromat => :outformat,
+                                   :my_unread_input => nothing, :νx => nothing)
+                @test unused_inputs(merge(inputs, Dict(typed => 1)), dir) == [typed => meant]
+            end
+            text = sprint(io -> warn_unused_inputs(merge(inputs, Dict(:tned => 1, :νx => 1)), dir; io))
+            @test occursin(":tned   (did you mean :tend?)\n", text)
+            @test occursin(":νx\n", text)
         end
     end
 

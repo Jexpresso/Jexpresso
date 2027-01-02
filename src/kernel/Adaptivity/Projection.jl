@@ -3001,6 +3001,13 @@ function conformity4ncf_q!(q, q_el_tmp, q_tmp, vaux, g_dss_cache,
             ip = lag.conn[e,i,j,1]
             q_tmp[ip,ieq] += lag.ω[i]*lag.ω_lag[j]*lag.Je[e,i,j]*q[ip,ieq]
         end
+        # corner elements (two Laguerre faces meeting), Laguerre in both directions
+        if haskey(lag, :cconn)
+            for ieq = 1:neqs, e = 1:size(lag.cconn, 1), j = 1:size(lag.cconn, 3), i = 1:size(lag.cconn, 2)
+                ip = lag.cconn[e,i,j]
+                q_tmp[ip,ieq] += lag.ω_lag[i]*lag.ω_lag[j]*lag.cJe[e,i,j]*q[ip,ieq]
+            end
+        end
     end
     if ladapt == true
         DSS_nc_gather_rhs!(q_tmp, SD, QT, q_el_tmp,

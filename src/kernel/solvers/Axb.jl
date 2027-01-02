@@ -75,7 +75,10 @@ function standard_linsolve!(sem, params, qp, inputs, OUTPUT_DIR)
                                          params.mesh.bdy_edge_in_elem,
                                          params.mesh.bdy_edge_type,
                                          params.ω, qp.neqs,
-                                         params.inputs, params.AD, sem.mesh.SD)
+                                         params.inputs, params.AD, sem.mesh.SD;
+                                         corner_far = sem.mesh.nsd == 2 ?
+                                             [f[1] for f in laguerre_corner_far_nodes(sem.mesh.connijk_lag_corner, sem.mesh.coords,
+                                                                                      sem.mesh.nelem_corner, sem.mesh.ngr)] : ())
 
     println(YELLOW_FG(string(" # Solve x=inv(A)*b: sparse storage ..............")))
 

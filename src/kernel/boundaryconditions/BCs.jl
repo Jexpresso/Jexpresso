@@ -256,7 +256,7 @@ function apply_boundary_conditions_lin_solve!(L, t, qe,
                                               xmax, ymax, zmax, xmin, ymin, zmin,
                                               RHS, rhs_el, ubdy,
                                               connijk_lag, bdy_edge_in_elem, bdy_edge_type,
-                                              ω, neqs, inputs, AD, SD)
+                                              ω, neqs, inputs, AD, SD; corner_far = ())
 
     if inputs[:lsparse]
         # SM HERE: uncomment this and write it for the Ax=b problem when using Dirichlet.
@@ -265,7 +265,7 @@ function apply_boundary_conditions_lin_solve!(L, t, qe,
                                            ngl, ngr, nelem_semi_inf, ω,
                                            xmax, ymax, zmax, xmin, ymin, zmin, ubdy, qe,
                                            connijk_lag, bdy_edge_in_elem, bdy_edge_type, RHS, L,
-                                           neqs, dirichlet!, neumann, inputs)
+                                           neqs, dirichlet!, neumann, inputs; corner_far)
     else
         # SM HERE: uncomment this and write it for the Ax=b problem when using Dirichlet.
         build_custom_bcs_lin_solve!(SD, t, coords, nx, ny, nz, npoin, npoin_linear,
@@ -273,7 +273,7 @@ function apply_boundary_conditions_lin_solve!(L, t, qe,
                                     ngl, ngr, nelem_semi_inf, ω,
                                     xmax, ymax, zmax, xmin, ymin, zmin, ubdy, qe,
                                     connijk_lag, bdy_edge_in_elem, bdy_edge_type, RHS, L,
-                                    neqs, dirichlet!, neumann, inputs)
+                                    neqs, dirichlet!, neumann, inputs; corner_far)
     end
     
 end
@@ -591,7 +591,7 @@ function build_custom_bcs_lin_solve_sparse!(::NSD_2D, t, coords, nx, ny, nz,
                                             ngl, ngr, nelem_semi_inf, ω,
                                             xmax, ymax, zmax, xmin, ymin, zmin, qbdy, qe,
                                             connijk_lag, bdy_edge_in_elem, bdy_edge_type, RHS, L,
-                                            neqs, dirichlet!, neumann, inputs)
+                                            neqs, dirichlet!, neumann, inputs; corner_far = ())
 
     for iedge = 1:nedges_bdy
 
@@ -630,7 +630,7 @@ function build_custom_bcs_lin_solve_sparse!(::NSD_2D, t, coords, nx, ny, nz,
     if ("Laguerre" in bdy_edge_type)
         _laguerre_lin_solve_rows!(L, RHS, qbdy, qe, coords, t, connijk_lag, poin_in_bdy_edge,
                                   bdy_edge_type, nedges_bdy, nelem_semi_inf, ngl, ngr, npoin,
-                                  neqs, inputs)
+                                  neqs, inputs; corner_far)
     end
 end
 
@@ -643,7 +643,7 @@ end
 #
 function _laguerre_lin_solve_rows!(L, RHS, qbdy, qe, coords, t, connijk_lag, poin_in_bdy_edge,
                                    bdy_edge_type, nedges_bdy, nelem_semi_inf, ngl, ngr, npoin,
-                                   neqs, inputs)
+                                   neqs, inputs; corner_far = ())
     sides = laguerre_side_columns_2D(connijk_lag, coords, poin_in_bdy_edge, bdy_edge_type,
                                      nedges_bdy, nelem_semi_inf, ngl, ngr)
     rows = Int[]
@@ -659,6 +659,13 @@ function _laguerre_lin_solve_rows!(L, RHS, qbdy, qe, coords, t, connijk_lag, poi
     end
     for e = 1:nelem_semi_inf, i = 1:ngl
         ip = connijk_lag[e, i, ngr]
+        push!(rows, ip)
+        for ieq = 1:neqs
+            RHS[ip,ieq] = 0.0
+        end
+    end
+    # far edges of the corner elements (two Laguerre faces meeting): homogeneous too
+    for ip in corner_far
         push!(rows, ip)
         for ieq = 1:neqs
             RHS[ip,ieq] = 0.0
@@ -713,7 +720,7 @@ function build_custom_bcs_lin_solve!(::NSD_2D, t, coords,
                                      ngl, ngr, nelem_semi_inf, ω,
                                      xmax, ymax, zmax, xmin, ymin, zmin, qbdy, qe,
                                      connijk_lag, bdy_edge_in_elem, bdy_edge_type, RHS, L,
-                                     neqs, dirichlet!, neumann, inputs)
+                                     neqs, dirichlet!, neumann, inputs; corner_far = ())
     
     for iedge = 1:nedges_bdy
 
@@ -745,7 +752,7 @@ function build_custom_bcs_lin_solve!(::NSD_2D, t, coords,
     if ("Laguerre" in bdy_edge_type)
         _laguerre_lin_solve_rows!(L, RHS, qbdy, qe, coords, t, connijk_lag, poin_in_bdy_edge,
                                   bdy_edge_type, nedges_bdy, nelem_semi_inf, ngl, ngr, npoin,
-                                  neqs, inputs)
+                                  neqs, inputs; corner_far)
     end
     
 end

@@ -864,6 +864,10 @@ function build_laplace_laguerre(SD::NSD_2D, basis, ω, mesh, metrics, T; lsparse
     _laplace_element_triplets!(Iv, Jv, Vv, @view(mesh.connijk_lag[:,:,:,1]), mesh.nelem_semi_inf,
                                basis[1].ψ, basis[1].dψ, ω[1], ngl,
                                basis[2].ψ, basis[2].dψ, ω[2], ngr, metrics[2])
+    # corner elements: Laguerre in both directions
+    _laplace_element_triplets!(Iv, Jv, Vv, mesh.connijk_lag_corner, mesh.nelem_corner,
+                               basis[2].ψ, basis[2].dψ, ω[2], ngr,
+                               basis[2].ψ, basis[2].dψ, ω[2], ngr, metrics[3])
     n = Int(mesh.npoin)
     if lsparse
         return sparse(Iv, Jv, Vv, n, n)
@@ -1580,7 +1584,11 @@ function matrix_wrapper_laguerre(::ContGal, SD, QT, basis, ω, mesh, metrics, N,
                                 mesh.ip2gip, mesh.gip2ip, mesh.pgip_ghost, mesh.pgip_owner, N, interp)
         end
         @time DSS_mass_Laguerre!(M, SD, Me, M_lag, mesh, N, TFloat; llump=inputs[:llump])
+        if typeof(SD) == NSD_2D
+            DSS_mass_corner!(M, mesh, ω[2], metrics[3].Je)
+        end
     else
+        mesh.nelem_corner > 0 && error("Laguerre corner elements (two Laguerre faces meeting) are only supported on the CPU backend.")
         if (typeof(SD) == NSD_1D)
             k = build_mass_matrix_1d_gpu!(backend)
             k(M_lag, basis[2].ψ, ω[2], metrics[2].Je, mesh.ngr;ndrange = (mesh.nelem_semi_inf*mesh.ngr), workgroupsize = (mesh.ngr))

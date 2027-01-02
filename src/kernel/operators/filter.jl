@@ -467,6 +467,33 @@ function _filter_laguerre_2D!(B, uaux, params, connijk_lag, Je_lag, neqs, TF)
         end
     end
 
+    # Corner elements (two Laguerre faces meeting): the Laguerre filter in both
+    # directions, integrated with ω_lag x ω_lag.
+    c = params.lag_corner
+    if c !== nothing
+        fy_lag = params.fy_lag
+        qc = zeros(TF, ngr, ngr); ti = zeros(TF, ngr, ngr)
+        @inbounds for e = 1:c.nelem, m = 1:neqs
+            for j = 1:ngr, i = 1:ngr
+                qc[i,j] = uaux[c.conn[e,i,j], m]
+            end
+            for j = 1:ngr, i = 1:ngr
+                acc = zero(TF)
+                for k = 1:ngr
+                    acc += fy_lag[i,k] * qc[k,j]
+                end
+                ti[i,j] = acc
+            end
+            for j = 1:ngr, i = 1:ngr
+                acc = zero(TF)
+                for k = 1:ngr
+                    acc += ti[i,k] * fy_t_lag[k,j]
+                end
+                B_lag[c.conn[e,i,j], m] += acc * ω_lag[i]*ω_lag[j]*c.metrics.Je[e,i,j]
+            end
+        end
+    end
+
     B .+= B_lag
     return nothing
 end

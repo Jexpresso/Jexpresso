@@ -25,7 +25,8 @@ function layer(edges; A = (0.3, 10.0), θ = 0.0)
         X = hcat(X, [A[1] + s*t[1] + h*n[1], A[2] + s*t[2] + h*n[2], 0.0])
         push!(s_of, s); conn[e, i, j, 1] = size(X, 2)
     end
-    (; ngl, ngr, coords = X, connijk_lag = conn, nelem_semi_inf = length(edges), s_of)
+    (; ngl, ngr, nsd = 2, coords = X, connijk_lag = conn, nelem_semi_inf = length(edges), s_of,
+     connijk_lag_corner = zeros(Int, 0, ngr, ngr), nelem_corner = 0)
 end
 
 f(s, j, k) = (1 + 0.3k)*s^nop - 2s^3 + 0.5j*s + j^2 + k

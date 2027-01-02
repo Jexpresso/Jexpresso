@@ -45,6 +45,15 @@ function compute_mass!(uaux, u, uauxe, mesh, metrics, ω, neqs, ::Inexact,::TOTA
                 mass += ρ*ωJac
             end
         end
+        # corner elements (two Laguerre faces meeting)
+        for iel=1:(length(metrics) > 2 ? mesh.nelem_corner : 0)
+            for j=1:mesh.ngr, i=1:mesh.ngr
+                ip = mesh.connijk_lag_corner[iel,i,j]
+                ωJac = ω2[i]*ω2[j]*metrics[3].Je[iel,i,j]
+                ρ    = uaux[ip,1]
+                mass += ρ*ωJac
+            end
+        end
     else
         u2uaux!(uaux, u, neqs, mesh.npoin)
         mass = 0.0	
@@ -81,6 +90,15 @@ function compute_mass!(uaux, u, uauxe, mesh, metrics, ω,neqs,::Inexact,::PERT)
            for j=1:mesh.ngr, i=1:mesh.ngl
                ip = mesh.connijk_lag[iel,i,j]
                ωJac = ω1[i]*ω2[j]*metrics[2].Je[iel,i,j]
+               ρ    = uaux[ip,1] + uauxe[ip,1]
+               mass += ρ*ωJac
+           end
+       end
+       # corner elements (two Laguerre faces meeting)
+       for iel=1:(length(metrics) > 2 ? mesh.nelem_corner : 0)
+           for j=1:mesh.ngr, i=1:mesh.ngr
+               ip = mesh.connijk_lag_corner[iel,i,j]
+               ωJac = ω2[i]*ω2[j]*metrics[3].Je[iel,i,j]
                ρ    = uaux[ip,1] + uauxe[ip,1]
                mass += ρ*ωJac
            end
@@ -149,10 +167,13 @@ function compute_energy!(uaux, u, uauxe, mesh, metrics, ω,neqs)
                 energy += te* ωJac
             end
         end
-        for iel=1:mesh.nelem_semi_inf
-            for j=1:mesh.ngr, i=1:mesh.ngl
-                ip = mesh.connijk_lag[iel,i,j]
-                ωJac = ω1[i]*ω2[j]*metrics[2].Je[iel,i,j]
+        # face layer elements, then the corner elements (two Laguerre faces meeting)
+        lag_blocks = ((mesh.connijk_lag, mesh.nelem_semi_inf, mesh.ngl, ω1, metrics[2].Je),)
+        length(metrics) > 2 && (lag_blocks = (lag_blocks..., (mesh.connijk_lag_corner, mesh.nelem_corner, mesh.ngr, ω2, metrics[3].Je)))
+        for (C, nel, na, ωa, Je) in lag_blocks, iel=1:nel
+            for j=1:mesh.ngr, i=1:na
+                ip = C[iel,i,j]
+                ωJac = ωa[i]*ω2[j]*Je[iel,i,j]
                 ρ    = uaux[ip,1]
                 u    = uaux[ip,2]/ρ
                 v    = uaux[ip,3]/ρ

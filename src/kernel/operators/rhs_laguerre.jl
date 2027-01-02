@@ -12,6 +12,7 @@ end
 function resetRHSToZero_inviscid_laguerre!(params)
     fill!(params.rhs_el_lag, zero(params.T))   
     fill!(params.RHS_lag,    zero(params.T))
+    params.lag_corner === nothing || fill!(params.lag_corner.rhs_el, zero(params.T))
 end
 
 function resetRHSToZero_viscous_laguerre!(params)
@@ -19,6 +20,10 @@ function resetRHSToZero_viscous_laguerre!(params)
     fill!(params.rhs_diffξ_el_lag, zero(params.T))
     fill!(params.rhs_diffη_el_lag, zero(params.T))
     fill!(params.RHS_visc_lag,     zero(params.T))
+    if params.lag_corner !== nothing
+        fill!(params.lag_corner.rhs_diffξ_el, zero(params.T))
+        fill!(params.lag_corner.rhs_diffη_el, zero(params.T))
+    end
 end
 
 function _build_rhs_laguerre!(RHS, u, params, time)
@@ -42,6 +47,8 @@ function _build_rhs_laguerre!(RHS, u, params, time)
      
     inviscid_rhs_el_laguerre!(u, params, params.mesh.connijk_lag, params.qp.qe, @view(params.mesh.coords[1,:]), @view(params.mesh.coords[2,:]), lsource, SD)
     DSS_rhs_laguerre!(params.RHS_lag, params.rhs_el_lag, params.mesh.connijk_lag, params.mesh.nelem_semi_inf, ngl, params.mesh.ngr, neqs, SD, params.AD)
+    c = params.lag_corner
+    c === nothing || DSS_rhs_laguerre!(params.RHS_lag, c.rhs_el, c.conn, c.nelem, params.mesh.ngr, params.mesh.ngr, neqs, SD, params.AD)
     #@info params.rhs_el_lag[1,1,2,2], params.mesh.connijk_lag[1,1,2]
     #@info params.rhs_el_lag[20,5,2,2], params.mesh.connijk_lag[20,5,2]
     #@info params.RHS_lag[6481,2]
@@ -54,6 +61,7 @@ function _build_rhs_laguerre!(RHS, u, params, time)
         
         viscous_rhs_el_laguerre!(u, params, params.mesh.connijk_lag, params.qp.qe, SD)
         DSS_rhs_laguerre!(params.RHS_visc_lag, params.rhs_diff_el_lag, params.mesh.connijk_lag, params.mesh.nelem_semi_inf, ngl, params.mesh.ngr, neqs, SD, params.AD)
+        c === nothing || DSS_rhs_laguerre!(params.RHS_visc_lag, c.rhs_diff_el, c.conn, c.nelem, params.mesh.ngr, params.mesh.ngr, neqs, SD, params.AD)
         
         params.RHS_lag[:,:] .= @view(params.RHS_lag[:,:]) .+ @view(params.RHS_visc_lag[:,:])
     end
@@ -135,23 +143,43 @@ end
 function inviscid_rhs_el_laguerre!(u, params, connijk_lag, qe, x, y, lsource, SD::NSD_2D)
     
     u2uaux!(@view(params.uaux[:,:]), u, params.neqs, params.mesh.npoin)
+    _inviscid_rhs_el_laguerre_block!(params, connijk_lag, params.mesh.nelem_semi_inf,
+                                     params.mesh.ngl, params.mesh.ngr,
+                                     params.basis.dψ, params.basis_lag.dψ, params.ω, params.ω_lag,
+                                     params.metrics_lag, params.F_lag, params.G_lag, params.S_lag,
+                                     params.uprimitive_lag, params.rhs_el_lag, qe, x, y, lsource, SD)
+    # corner elements: Laguerre in both directions
+    c = params.lag_corner
+    if c !== nothing
+        _inviscid_rhs_el_laguerre_block!(params, c.conn, c.nelem, params.mesh.ngr, params.mesh.ngr,
+                                         params.basis_lag.dψ, params.basis_lag.dψ, params.ω_lag, params.ω_lag,
+                                         c.metrics, c.F, c.G, c.S, c.uprimitive, c.rhs_el, qe, x, y, lsource, SD)
+    end
+    uaux2u!(u, @view(params.uaux[:,:]), params.neqs, params.mesh.npoin)
+end
+
+# One set of 2D layer elements, n1 x n2 nodes with bases dψ1 (ξ) and dψ2 (η):
+# the face elements (ngl x ngr) or the corner elements (ngr x ngr).
+function _inviscid_rhs_el_laguerre_block!(params, conn, nel, n1, n2, dψ1, dψ2, ω1, ω2,
+                                          metrics, F_lag, G_lag, S_lag, uprimitive_lag, rhs_el_lag,
+                                          qe, x, y, lsource, SD::NSD_2D)
     lref = _lag_subtract_reference(params.SOL_VARS_TYPE)
-    Fr = zeros(eltype(params.F_lag), params.neqs); Gr = similar(Fr); Sr = similar(Fr)
+    Fr = zeros(eltype(F_lag), params.neqs); Gr = similar(Fr); Sr = similar(Fr)
 
     xmin = params.xmin; xmax = params.xmax; ymax = params.ymax
-    for iel=1:params.mesh.nelem_semi_inf
+    for iel=1:nel
         
-        for j=1:params.mesh.ngr, i=1:params.mesh.ngl
-            ip = connijk_lag[iel,i,j]
-            user_primitives!(@view(params.uaux[ip,:]), @view(qe[ip,:]), @view(params.uprimitive_lag[i,j,:]), params.SOL_VARS_TYPE)
+        for j=1:n2, i=1:n1
+            ip = conn[iel,i,j]
+            user_primitives!(@view(params.uaux[ip,:]), @view(qe[ip,:]), @view(uprimitive_lag[i,j,:]), params.SOL_VARS_TYPE)
             
-            user_flux!(@view(params.F_lag[i,j,:]), @view(params.G_lag[i,j,:]), SD,
+            user_flux!(@view(F_lag[i,j,:]), @view(G_lag[i,j,:]), SD,
                         @view(params.uaux[ip,:]), 
                         @view(qe[ip,:]),         #pref
                        params.mesh, params.CL, params.SOL_VARS_TYPE; neqs=params.neqs)
             
             if lsource
-                user_source!(@view(params.S_lag[i,j,:]),
+                user_source!(@view(S_lag[i,j,:]),
                              @view(params.uaux[ip,:]),
                              @view(qe[ip,:]),          #ρref 
                              params.mesh.npoin, params.CL, params.SOL_VARS_TYPE;
@@ -161,23 +189,22 @@ function inviscid_rhs_el_laguerre!(u, params, connijk_lag, qe, x, y, lsource, SD
                 user_flux!(Fr, Gr, SD, @view(qe[ip,:]), @view(qe[ip,:]), params.mesh,
                            params.CL, params.SOL_VARS_TYPE; neqs=params.neqs)
                 for ieq = 1:params.neqs
-                    params.F_lag[i,j,ieq] -= Fr[ieq]
-                    params.G_lag[i,j,ieq] -= Gr[ieq]
+                    F_lag[i,j,ieq] -= Fr[ieq]
+                    G_lag[i,j,ieq] -= Gr[ieq]
                 end
                 if lsource
                     user_source!(Sr, @view(qe[ip,:]), @view(qe[ip,:]),
                                  params.mesh.npoin, params.CL, params.SOL_VARS_TYPE;
                                  neqs=params.neqs, x=x[ip],y=y[ip], xmax = xmax, xmin=xmin, ymax=ymax)
                     for ieq = 1:params.neqs
-                        params.S_lag[i,j,ieq] -= Sr[ieq]
+                        S_lag[i,j,ieq] -= Sr[ieq]
                     end
                 end
             end
         end
-        _expansion_inviscid_laguerre!(u, params.neqs, params.mesh.ngl, params.mesh.ngr, params.basis.dψ, params.basis_lag.dψ, params.ω, params.ω_lag, params.F_lag, params.G_lag, params.S_lag, 
-        params.metrics_lag.Je, params.metrics_lag.dξdx,params.metrics_lag.dξdy, params.metrics_lag.dηdx, params.metrics_lag.dηdy, params.rhs_el_lag, iel, params.CL, params.QT, SD, params.AD)
+        _expansion_inviscid_laguerre!(nothing, params.neqs, n1, n2, dψ1, dψ2, ω1, ω2, F_lag, G_lag, S_lag, 
+        metrics.Je, metrics.dξdx, metrics.dξdy, metrics.dηdx, metrics.dηdy, rhs_el_lag, iel, params.CL, params.QT, SD, params.AD)
     end
-    uaux2u!(u, @view(params.uaux[:,:]), params.neqs, params.mesh.npoin)
 end
 
 function viscous_rhs_el_laguerre!(u, params, connijk_lag, qe, SD::NSD_1D)
@@ -205,30 +232,48 @@ end
 
 function viscous_rhs_el_laguerre!(u, params, connijk_lag, qe, SD::NSD_2D)
     
+    _viscous_rhs_el_laguerre_block!(params, connijk_lag, params.mesh.nelem_semi_inf,
+                                    params.mesh.ngl, params.mesh.ngr,
+                                    params.basis.ψ, params.basis.dψ, params.basis_lag.ψ, params.basis_lag.dψ,
+                                    params.ω, params.ω_lag, params.metrics_lag, params.uprimitive_lag,
+                                    params.rhs_diffξ_el_lag, params.rhs_diffη_el_lag, qe, SD)
+    #@info maximum(params.rhs_diffξ_el_lag[:,:,:,1]),maximum(params.rhs_diffη_el_lag[:,:,:,1])
+    params.rhs_diff_el_lag .= @views (params.rhs_diffξ_el_lag .+ params.rhs_diffη_el_lag)
+    # corner elements: Laguerre in both directions
+    c = params.lag_corner
+    if c !== nothing
+        _viscous_rhs_el_laguerre_block!(params, c.conn, c.nelem, params.mesh.ngr, params.mesh.ngr,
+                                        params.basis_lag.ψ, params.basis_lag.dψ, params.basis_lag.ψ, params.basis_lag.dψ,
+                                        params.ω_lag, params.ω_lag, c.metrics, c.uprimitive,
+                                        c.rhs_diffξ_el, c.rhs_diffη_el, qe, SD)
+        c.rhs_diff_el .= c.rhs_diffξ_el .+ c.rhs_diffη_el
+    end
+end
+
+# One set of 2D layer elements (see _inviscid_rhs_el_laguerre_block!).
+function _viscous_rhs_el_laguerre_block!(params, conn, nel, n1, n2, ψ1, dψ1, ψ2, dψ2, ω1, ω2,
+                                         metrics, uprimitive_lag, rhs_diffξ_el, rhs_diffη_el, qe, SD::NSD_2D)
     lref = _lag_subtract_reference(params.SOL_VARS_TYPE)
-    pr   = zeros(eltype(params.uprimitive_lag), size(params.uprimitive_lag, 3))
-    for iel=1:params.mesh.nelem_semi_inf
-        for j=1:params.mesh.ngr, i=1:params.mesh.ngl
-            ip = connijk_lag[iel,i,j]
-            user_primitives!(@view(params.uaux[ip,:]),@view(qe[ip,:]),@view(params.uprimitive_lag[i,j,:]),params.SOL_VARS_TYPE)
+    pr   = zeros(eltype(uprimitive_lag), size(uprimitive_lag, 3))
+    for iel=1:nel
+        for j=1:n2, i=1:n1
+            ip = conn[iel,i,j]
+            user_primitives!(@view(params.uaux[ip,:]),@view(qe[ip,:]),@view(uprimitive_lag[i,j,:]),params.SOL_VARS_TYPE)
             if lref
                 # diffuse the departure from the reference primitives (see
                 # _lag_subtract_reference)
                 user_primitives!(@view(qe[ip,:]),@view(qe[ip,:]),pr,params.SOL_VARS_TYPE)
-                @views params.uprimitive_lag[i,j,:] .-= pr
+                @views uprimitive_lag[i,j,:] .-= pr
             end
         end
         
         for ieq = 1:params.neqs    
-              _expansion_visc_laguerre!(params.rhs_diffξ_el_lag, params.rhs_diffη_el_lag, params.uprimitive_lag, params.visc_coeff, params.ω, params.ω_lag, params.mesh.ngl, params.mesh.ngr, 
-            params.basis.ψ, params.basis.dψ, params.basis_lag.ψ, params.basis_lag.dψ, params.metrics_lag.Je, params.metrics_lag.dξdx, params.metrics_lag.dξdy, params.metrics_lag.dηdx, 
-            params.metrics_lag.dηdy, params.inputs, iel, ieq, params.QT, SD, params.AD)
+            _expansion_visc_laguerre!(rhs_diffξ_el, rhs_diffη_el, uprimitive_lag, params.visc_coeff, ω1, ω2, n1, n2, 
+                                      ψ1, dψ1, ψ2, dψ2, metrics.Je, metrics.dξdx, metrics.dξdy, metrics.dηdx, 
+                                      metrics.dηdy, params.inputs, iel, ieq, params.QT, SD, params.AD)
         end
         
     end
-    
-    #@info maximum(params.rhs_diffξ_el_lag[:,:,:,1]),maximum(params.rhs_diffη_el_lag[:,:,:,1])
-    params.rhs_diff_el_lag .= @views (params.rhs_diffξ_el_lag .+ params.rhs_diffη_el_lag)
 end
 
 

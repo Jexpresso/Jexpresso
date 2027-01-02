@@ -941,8 +941,13 @@ function _build_rhs!(RHS, u, params, time)
                           params.cache_ghost_p, params.q_ghost_p,
                           params.cache_ghost_c, params.q_ghost_c,
                           params.interp; neqs = neqs,
-                          lag = params.laguerre ? (; conn = params.mesh.connijk_lag, Je = params.metrics_lag.Je,
-                                                     ω = params.ω, ω_lag = params.ω_lag) : nothing)
+                          lag = !params.laguerre ? nothing :
+                                params.lag_corner === nothing ?
+                                (; conn = params.mesh.connijk_lag, Je = params.metrics_lag.Je,
+                                   ω = params.ω, ω_lag = params.ω_lag) :
+                                (; conn = params.mesh.connijk_lag, Je = params.metrics_lag.Je,
+                                   ω = params.ω, ω_lag = params.ω_lag,
+                                   cconn = params.lag_corner.conn, cJe = params.lag_corner.metrics.Je))
     end
     
     _rhs_bc_micro_host!(u, params, time)

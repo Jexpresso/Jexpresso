@@ -50,7 +50,7 @@ const OTHER_INPUT_KEYS = Set{Symbol}([
     :ldss_differentiation, :ldss_laplace, :lelementLearning, :les_filter_width, :les_projection,
     :lesprofile_vars, :lesspectra_vars, :lesstress_vars, :lfilter_upper, :lhevi, :limex,
     :linit_only, :llagrange_projection, :llaguerre_1d_left, :llaguerre_1d_right, :llaguerre_bc,
-    :llump, :lmanufactured_solution, :lneumann, :loutput_pert, :lperiodic_laguerre,
+    :llump, :lmanufactured_solution, :lneumann, :loptimization, :loutput_pert, :lperiodic_laguerre,
     :lphysics_grid, :lplot_surf3d, :lpod, :lpositivity, :lprecompile_pass, :lprecompile_warmup,
     :lproject_to_sphere, :lrestart_amr, :lrestart_vtk, :lsaturation, :lschlieren, :lsparse,
     :lsphere_forcing, :lspherical_shell, :lstop_on_bad_grid, :lsutherland, :ltwo_stream_radiation,

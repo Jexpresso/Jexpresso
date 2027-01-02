@@ -345,15 +345,30 @@ _push_times!(out::Vector{Float64}, x::Number) = (push!(out, Float64(x)); out)
 _push_times!(out::Vector{Float64}, x) = (for y in x; _push_times!(out, y); end; out)
 
 """
+    period_due(t, tprev, period) -> Bool
+
+Whether the step from `tprev` to `t` reaches or passes a multiple of `period`. True
+once per period, whatever the time step; never if `period` is not positive.
+"""
+function period_due(t, tprev, period)
+    period > 0 || return false
+    # The margin accepts a `t` that round-off left just short of the multiple.
+    nperiods(s) = floor(s / period + 1e-6)
+    return nperiods(t) > nperiods(tprev)
+end
+
+"""
     restart_times(spec) -> Union{Nothing, Vector{Float64}}
-    restart_due(t, spec, times) -> Bool
+    restart_due(t, tprev, spec, times) -> Bool
 
 `:restart_time` takes two forms and the HDF5 restart callback has to serve
 both:
 
-  * a NUMBER is a period: a restart is written whenever `t` is a multiple of
-    it, and `0.0` disables restarts (the default). This is the historical form,
-    `:restart_time => 9000.0`;
+  * a NUMBER is a period, and `0.0` disables restarts (the default). One restart
+    is written per period, at the end of the step from `tprev` to `t` that
+    reaches or passes a multiple of it. Its time can be up to a step after the
+    multiple, because the period does not change the time steps. This is the
+    historical form, `:restart_time => 9000.0`;
 
   * anything else -- a range, a vector, a tuple of splatted ranges -- is a LIST
     of explicit times, exactly what `:diagnostics_at_times` takes, so a deck
@@ -375,8 +390,8 @@ the same test `condition` applies to `:diagnostics_at_times`.
 restart_times(spec::Number) = nothing
 restart_times(spec)         = flatten_times(spec)
 
-restart_due(t, period::Number, ::Nothing)       = period != 0.0 && rem(t, period) < 1e-3
-restart_due(t, _,              times::Vector{Float64}) = any(==(t), times)
+restart_due(t, tprev, period::Number, ::Nothing) = period_due(t, tprev, period)
+restart_due(t, _, _, times::Vector{Float64}) = any(==(t), times)
 
 function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_amr])
 
@@ -546,13 +561,7 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
         cfl_report(params, u, inputs[:tinit]; dt = inputs[:Δt])
     end
 
-    function rad_condition(u, t, integrator)
-        if (rem(t,rad_time) < 1e-3)
-            return true
-        else
-            return false
-        end
-    end
+    rad_condition(u, t, integrator) = period_due(t, integrator.tprev, rad_time)
 
     function do_radiation!(integrator)
         if (params.inputs[:RT_atmos_coupling])
@@ -573,7 +582,7 @@ function time_loop!(inputs, params, u, args...; amr_restart = inputs[:lrestart_a
 
     function restart_condition(u, t, integrator)
         in_warmup[] && return false
-        return restart_due(t, restart_time, restart_list)
+        return restart_due(t, integrator.tprev, restart_time, restart_list)
     end
     function do_restart!(integrator)
         idx         = idx_ref[]

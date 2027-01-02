@@ -44,6 +44,13 @@ function params_setup(sem,
     end
 
     backend = inputs[:backend]
+
+	  if !get(inputs, :loptimization, false) && !(T <: AbstractFloat)
+        error("Number type T = $T is not a float. Non-float types require :loptimization => true.")
+		    #Safeguard. ForwardDiff.jl for optimization may use non-float type for T. 
+		    #Checking here to make sure that T<:AbstractFloat if this is not an optimization run.
+    end
+	
     # JEXPRESSO_DEV_STORAGE=1 (:storage_backend => CUDABackend(), user_inputs.jl):
     # the arrays the host only READS live on the GPU, everything the host mutates
     # stays on `backend`.  Only allocate_SamMicrophysics is switched over: it is
@@ -334,10 +341,21 @@ function params_setup(sem,
     #------------------------------------------------------------------------------------
     # Populate solution arrays
     #------------------------------------------------------------------------------------
-    if (sem.mesh.SD != NSD_1D()) && !(sem.mesh.lLaguerre)
+    # Laguerre meshes skip this unless the mesh is adaptive: without AMR the
+    # projection only averages copies, which their (non-AMR) references were
+    # computed without.
+    if (sem.mesh.SD != NSD_1D()) && (!(sem.mesh.lLaguerre) || inputs[:ladapt] == true)
         if rank == 0
             println(" # start conformity4ncf_q!")
         end
+        # Laguerre runs carry (finite, layer) tuples: the finite-element
+        # metrics and weights, and the layer elements passed as `lag` so
+        # that the projection averages the face nodes with their full mass
+        # and leaves the (conforming) layer nodes unchanged.
+        ncf_Je = sem.mesh.lLaguerre ? sem.metrics[1].Je : sem.metrics.Je
+        ncf_ω  = sem.mesh.lLaguerre ? sem.ω[1] : sem.ω
+        ncf_lag = sem.mesh.lLaguerre ?
+            (; conn = sem.mesh.connijk_lag, Je = sem.metrics[2].Je, ω = sem.ω[1], ω_lag = sem.ω[2]) : nothing
         g_dss_cache_qp = setup_assembler(sem.mesh.SD, qp.qn, sem.mesh.ip2gip, sem.mesh.gip2owner)
         if !restored_amr_state
             conformity4ncf_q!(qp.qn, rhs_el_tmp, @view(utmp[:,:]), vaux,
@@ -345,22 +363,22 @@ function params_setup(sem,
                               sem.mesh.SD,
                               sem.QT, sem.mesh.connijk,
                               sem.mesh, sem.matrix.Minv,
-                              sem.metrics.Je, sem.ω, sem.AD,
+                              ncf_Je, ncf_ω, sem.AD,
                               q_el, q_el_pro,
                               cache_ghost_p, q_ghost_p,
                               cache_ghost_c, q_ghost_c,
-                              sem.interp; ladapt=inputs[:ladapt], neqs=qp.neqs)
+                              sem.interp; ladapt=inputs[:ladapt], neqs=qp.neqs, lag=ncf_lag)
         end
         conformity4ncf_q!(qp.qe, rhs_el_tmp, @view(utmp[:,:]), vaux, 
                           g_dss_cache_qp,
                           sem.mesh.SD, 
                           sem.QT, sem.mesh.connijk, 
                           sem.mesh, sem.matrix.Minv, 
-                          sem.metrics.Je, sem.ω, sem.AD, 
+                          ncf_Je, ncf_ω, sem.AD, 
                           q_el, q_el_pro,
                           cache_ghost_p, q_ghost_p,
                           cache_ghost_c, q_ghost_c,
-                          sem.interp; ladapt=inputs[:ladapt], neqs=qp.neqs)
+                          sem.interp; ladapt=inputs[:ladapt], neqs=qp.neqs, lag=ncf_lag)
         #
         # Keep the reference pressure qe[:,end] consistent with the projected reference state.
         # The projection above averages qe[:,1:neqs] over all copies of a node (periodic images,
@@ -379,11 +397,11 @@ function params_setup(sem,
                           sem.mesh.SD,
                           sem.QT, sem.mesh.connijk,
                           sem.mesh, sem.matrix.Minv,
-                          sem.metrics.Je, sem.ω, sem.AD,
+                          ncf_Je, ncf_ω, sem.AD,
                           q_el, q_el_pro,
                           cache_ghost_p, q_ghost_p,
                           cache_ghost_c, q_ghost_c,
-                          sem.interp; ladapt=inputs[:ladapt], neqs=1)
+                          sem.interp; ladapt=inputs[:ladapt], neqs=1, lag=ncf_lag)
         if inputs[:lmoist] && sem.SOL_VARS_TYPE == PERT() && backend == CPU()
             reference_pressure_from_model_eos!(qp.qe, @view(sem.mesh.coords[end, :]), sem.mesh.npoin, sem.mesh.SD)  # same height as do_micro_physics!
         end
@@ -654,6 +672,12 @@ function params_setup(sem,
                   sgs,
                   sgs_stress,
                   timers,
+                  # AMR: non-conforming projection arrays and the context
+                  # amr_strategy! re-runs sem_setup with
+                  q_el, q_el_pro, q_ghost_p, q_ghost_c,
+                  cache_ghost_p, cache_ghost_c,
+                  OUTPUT_DIR,
+                  sem.interp, sem.project, sem.nparts, sem.distribute,
                   bc_cons = bc_cons,
                   lnc_facets,
                   dg_scratch,

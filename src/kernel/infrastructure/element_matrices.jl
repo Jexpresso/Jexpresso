@@ -1570,6 +1570,15 @@ function matrix_wrapper_laguerre(::ContGal, SD, QT, basis, ω, mesh, metrics, N,
             build_mass_matrix_Laguerre!(M_lag, SD, QT, basis[1].ψ, basis[2].ψ, ω[1], ω[2], mesh, metrics[2], N, Q, TFloat)
         end
         
+        # Hanging nodes (AMR): as in matrix_wrapper, the CG mortar gather of
+        # the finite-element mass before its assembly, the scatter after the
+        # global one. The layer elements have no hanging nodes (the layer is
+        # refined along the face only, its columns stay conforming).
+        if (inputs[:ladapt] == true)
+            DSS_nc_gather_mass!(M, mesh, SD, QT, Me, mesh.connijk, mesh.poin_in_edge,
+                                mesh.non_conforming_facets, mesh.non_conforming_facets_parents_ghost,
+                                mesh.ip2gip, mesh.gip2ip, mesh.pgip_ghost, mesh.pgip_owner, N, interp)
+        end
         @time DSS_mass_Laguerre!(M, SD, Me, M_lag, mesh, N, TFloat; llump=inputs[:llump])
     else
         if (typeof(SD) == NSD_1D)
@@ -1617,6 +1626,13 @@ function matrix_wrapper_laguerre(::ContGal, SD, QT, basis, ω, mesh, metrics, N,
     # Boundary normals averaged at shared nodes, as in matrix_wrapper (this
     # setup never did it: e.g. curved walls kept per-edge normals).
     DSS_global_normals!(metrics[1].nx, metrics[1].ny, metrics[1].nz, mesh, SD)
+
+    if (inputs[:ladapt] == true) && backend == CPU()
+        DSS_nc_scatter_mass!(M, SD, QT, Me, mesh.connijk, mesh.poin_in_edge, mesh.non_conforming_facets,
+                             mesh.non_conforming_facets_children_ghost, mesh.ip2gip, mesh.gip2ip, mesh.cgip_ghost, mesh.cgip_owner, N, interp,
+                             mesh.ip_dup_next)
+        _nc_sync_ncf!(M, mesh)
+    end
 
     # Boundary-flux masses: built after g_dss_cache exists, from the finite-
     # element basis, weights and edge Jacobians (basis, ω and metrics are

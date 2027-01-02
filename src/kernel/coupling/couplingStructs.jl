@@ -285,7 +285,9 @@ const _CACHE_FINGERPRINT_KEYS = (
 # (build_laguerre_layer_2D), layer metrics taken from the node coordinates,
 # stiffness assembled from the full metrics; cached Laguerre meshes, metrics
 # and matrices are stale.
-const _CACHE_SCHEMA_VERSION = 10
+# v11: the 2D terrain warp without a Laguerre layer moved a single node, to NaN;
+# cached metrics and matrices of those cases are invalid.
+const _CACHE_SCHEMA_VERSION = 11
 
 # Signature of the field sets of the structs that get serialized into the
 # caches (St_mesh in the mesh cache, St_metrics in the SEM cache).

@@ -24,7 +24,7 @@ function user_primitives_gpu(u,qe,lpert)
     end
 end
 
-function user_uout!(ip, ET, uout, u, qe; mp = mp)
+function user_uout!(ip, ET, uout, u, qe; mp = mp, kwargs...)
     PhysConst = PhysicalConst{Float64}()
 
     if ET == TOTAL()

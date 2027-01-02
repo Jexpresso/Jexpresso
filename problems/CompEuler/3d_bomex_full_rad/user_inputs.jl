@@ -78,7 +78,7 @@ function user_inputs()
         # Output parameters
         #---------------------------------------------------------------------------
         :outformat            => "vtk",
-        :output_dir           => "/scratch/tissaoui/",
+        :output_dir           => "./output",
         :loutput_pert         => true,
         :lwrite_initial       => true,
 	:loverwrite_output   => true,

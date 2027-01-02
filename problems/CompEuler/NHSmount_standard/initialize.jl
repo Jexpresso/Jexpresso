@@ -1,6 +1,6 @@
 using Base
 
-function initialize(SD::NSD_2D, PT::CompEuler, mesh::St_mesh, inputs, OUTPUT_DIR::String, TFloat)
+function initialize(SD::NSD_2D, PT, mesh::St_mesh, inputs, OUTPUT_DIR::String, TFloat)
     """
 
                 """
@@ -9,7 +9,8 @@ function initialize(SD::NSD_2D, PT::CompEuler, mesh::St_mesh, inputs, OUTPUT_DIR
 
     
     qvars = ("dρ", "dρu", "dρv", "dρθ")
-    q = define_q(SD, mesh.nelem, mesh.npoin, mesh.ngl, qvars, TFloat, inputs[:backend]; neqs=length(qvars))
+    qoutvars = ("dρ", "du", "dv", "dθ")
+    q = define_q(SD, mesh.nelem, mesh.npoin, mesh.ngl, qvars, TFloat, inputs[:backend]; neqs=length(qvars), qoutvars=qoutvars)
     if (inputs[:backend] == CPU()) 
         PhysConst = PhysicalConst{Float64}()
         θref = 280.0 #K

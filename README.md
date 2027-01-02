@@ -430,7 +430,7 @@ mpiexec -n 10 julia --project=. src/Jexpresso.jl MHD fluxEmergenceSon2025DSGS
 
 ```julia
 using Jexpresso
-Jexpresso.run_case("CompEuler", "3d_bomex")
+Jexpresso.run_case("CompEuler", "3d_bomex_full_rad")
 ```
 <img src="assets/bomex.png"
      alt="Markdown icon"

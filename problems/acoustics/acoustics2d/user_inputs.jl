@@ -40,7 +40,7 @@ function user_inputs()
         :mount_type => "agnesi",        
         :h_mount => 1000.0,
         :a_mount => 2000.0,
-        :c_moint => 5000.0,
+        :c_mount => 5000.0,
         #:gmsh_filename       => "./meshes/gmsh_grids/hexa_TFI_RTB20x20.msh", #for nop=4
         #:gmsh_filename       => "./meshes/gmsh_grids/hexa_TFI_10x10_periodic.msh", #for nop=4
         #:gmsh_filename       => "./meshes/gmsh_grids/hexa_TFI_10x10.msh", #for nop=4

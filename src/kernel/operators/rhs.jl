@@ -940,7 +940,9 @@ function _build_rhs!(RHS, u, params, time)
                           params.q_el, params.q_el_pro,
                           params.cache_ghost_p, params.q_ghost_p,
                           params.cache_ghost_c, params.q_ghost_c,
-                          params.interp; neqs = neqs)
+                          params.interp; neqs = neqs,
+                          lag = params.laguerre ? (; conn = params.mesh.connijk_lag, Je = params.metrics_lag.Je,
+                                                     ω = params.ω, ω_lag = params.ω_lag) : nothing)
     end
     
     _rhs_bc_micro_host!(u, params, time)

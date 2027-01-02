@@ -53,6 +53,8 @@ jobs:
       # they need no package instantiation either. Seconds, not minutes.
       - name: Unit-test the POD kernel
         run: julia test/test_pod.jl
+      - name: Unit-test the run status file
+        run: julia test/test_run_status.jl
       - name: POD reference benchmark (closed-form)
         run: julia test/test_pod_benchmark.jl
       - name: Unit-test the input overrides file

@@ -29,6 +29,7 @@ function driver(nparts,
         flush(stdout)
     end
 
+    status_phase(:mesh)
     _t_sem = time_ns()
 
     #---------------------------------------------------------
@@ -169,6 +170,7 @@ function driver(nparts,
         #
         sparams = build_sphere_params(smesh, smetrics, inputs; neqs = qsphere.neqs)
 
+        status_phase(:solve)
         @time tfinal = sphere_time_loop!(smesh, smetrics, sparams, qsphere,
                                          inputs, OUTPUT_DIR; verbose = (rank == 0))
 
@@ -234,6 +236,7 @@ function driver(nparts,
             print(" # initialize() ......... ")
             flush(stdout)
         end
+        status_phase(:initialize)
         _t_init = time_ns()
 
         if inputs[:backend] != CPU()
@@ -243,6 +246,7 @@ function driver(nparts,
         # lRT_problem builds its own problem and exits early — it does not
         # use params_setup or time_loop!. Standalone-only branch.
         if inputs[:lRT_problem]
+            status_phase(:solve)
             build_rad!(sem, partitioned_model, inputs, nparts, distribute)
 
             return
@@ -281,6 +285,7 @@ function driver(nparts,
     #---------------------------------------------------------
     # Parameters setup (shared).
     #---------------------------------------------------------
+    status_phase(:setup)
     if rank == 0 println(" # Params_setup ..................................") end
 
     params, u = params_setup(sem, qp, inputs, OUTPUT_DIR, TFloat, tspan;
@@ -322,6 +327,7 @@ function driver(nparts,
         # compiles the same code on one REAL step inside time_loop! and then
         # continues the simulation from it. When that pass is on, the call
         # below returns immediately (see precompile_warmup_run!).
+        status_phase(:warmup)
         precompile_warmup_run!(inputs, params, u, partitioned_model,
                                is_coupled, coupling)
 
@@ -334,6 +340,7 @@ function driver(nparts,
         #-----------------------------------------------------------------------------------
         # Problems that lead to Lx = RHS (standalone only).
         #-----------------------------------------------------------------------------------
+        status_phase(:solve)
         if (inputs[:backend] == CPU())
             if inputs[:lelementLearning]
                 element_learning_linsolve!(sem, params, qp, inputs, OUTPUT_DIR, TFloat, rank)

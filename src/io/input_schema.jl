@@ -158,6 +158,7 @@ function _build_input_schema()
     spec(:lwrite_initial, :bool, true, "Also write the initial condition.")
     spec(:plot_matrix, :bool, true, "Draw all variables in one picture instead of one picture each."; needs = :outformat => "png")
     spec(:lstep_heartbeat, :bool, false, "Print progress during the run: step, time, speed and estimated time left.")
+    spec(:lstatus_file, :bool, false, "Write the progress of the run to status.jsonl in the output folder, for a GUI or a script to read.")
     spec(:lcrash_guard, :bool, false, "Check the solution for invalid values and, if it blows up, save the last good state and a report before stopping.")
 
     #--- Restart ---
